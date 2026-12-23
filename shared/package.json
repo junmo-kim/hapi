@@ -16,6 +16,8 @@
         "./slashCommands": "./src/slashCommands.ts",
         "./buildInfo": "./src/buildInfo.ts",
         "./conversationHistory": "./src/conversationHistory.ts",
+        "./conversationOutline": "./src/conversationOutline.ts",
+        "./userContent": "./src/userContent.ts",
         "./modes": "./src/modes.ts",
         "./peerSpawnDefaults": "./src/peerSpawnDefaults.ts",
         "./rpcMethods": "./src/rpcMethods.ts",

@@ -1,6 +1,7 @@
 import type { NormalizedMessage } from '@/chat/types'
 import type { AttachmentMetadata } from '@/types/api'
 import { isObject } from '@hapi/protocol'
+import { readUserContentText } from '@hapi/protocol/userContent'
 
 function parseAttachments(raw: unknown): AttachmentMetadata[] | undefined {
     if (!Array.isArray(raw)) return undefined
@@ -34,30 +35,16 @@ export function normalizeUserRecord(
     content: unknown,
     meta?: unknown,
 ): NormalizedMessage | null {
-    if (typeof content === 'string') {
-        return {
-            id: messageId,
-            localId,
-            createdAt,
-            role: 'user',
-            content: { type: 'text', text: content },
-            isSidechain: false,
-            meta
-        }
+    const text = readUserContentText(content)
+    if (text === null) return null
+    const attachments = isObject(content) ? parseAttachments(content.attachments) : undefined
+    return {
+        id: messageId,
+        localId,
+        createdAt,
+        role: 'user',
+        content: isObject(content) ? { type: 'text', text, attachments } : { type: 'text', text },
+        isSidechain: false,
+        meta
     }
-
-    if (isObject(content) && content.type === 'text' && typeof content.text === 'string') {
-        const attachments = parseAttachments(content.attachments)
-        return {
-            id: messageId,
-            localId,
-            createdAt,
-            role: 'user',
-            content: { type: 'text', text: content.text, attachments },
-            isSidechain: false,
-            meta
-        }
-    }
-
-    return null
 }

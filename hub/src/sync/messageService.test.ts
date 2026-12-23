@@ -7,7 +7,7 @@
  * Race-D (CLI offline): no CLI socket in room → immediate DELETE, message-cancelled emit, no ack call
  * Race-E (partial ack): broadcast ack receives err + [{ removed: true }] → DELETE + status='cancelled'
  */
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, spyOn } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -473,6 +473,120 @@ describe('MessageService message pagination', () => {
         expect(context?.targetMessageId).toBe(target.id)
         expect(context?.messages.map(message => message.id)).toContain(target.id)
     })
+    describe('conversation outline', () => {
+        // Prompts sit between runs of agent rows, some large enough to be stored compressed.
+        function seedOutlineSession(store: Store, tag: string, rows: number) {
+            const session = makeSession(store, tag)
+            const prompts: Array<{ id: string; text: string }> = []
+            for (let index = 0; index < rows; index += 1) {
+                const isPrompt = index % 14 === 3
+                const text = isPrompt ? `Prompt ${index}` : `reply ${index} ${'x'.repeat(index % 3 === 0 ? 2_000 : 10)}`
+                const { message } = store.messages.addImportedMessage(session.id, isPrompt
+                    ? { role: 'user', content: { type: 'text', text: index % 28 === 3 ? `${text} ${'long '.repeat(200)}` : text } }
+                    : { role: 'agent', content: { type: 'codex', data: { type: 'message', message: text } } },
+                `row-${index}`, 1_000 + Math.floor(index / 5))
+                if (isPrompt) prompts.unshift({ id: message.id, text })
+            }
+            return { session, prompts }
+        }
+
+        it('pages every prompt newest first without overlap or omission', async () => {
+            const store = makeStore()
+            const { session, prompts } = seedOutlineSession(store, 'outline-pages', 1_000)
+            const service = makeService(store)
+
+            const first = await service.getConversationOutline(session.id, { limit: 20, before: null, query: null })
+            expect(first.items).toHaveLength(20)
+            const ids = first.items.map((item) => item.messageId)
+            let next = first.nextBefore
+            while (next) {
+                const [at, seq] = next.split(':').map(Number)
+                const page = await service.getConversationOutline(session.id, {
+                    limit: 20, before: { at: at!, seq: seq! }, query: null
+                })
+                ids.push(...page.items.map((item) => item.messageId))
+                next = page.nextBefore
+            }
+
+            expect(ids).toEqual(prompts.map((prompt) => prompt.id))
+            expect(first.items.every((item) => item.label.length <= 96)).toBe(true)
+        })
+
+        it('ends the list at the first prompt when a page fills exactly there', async () => {
+            const store = makeStore()
+            const session = makeSession(store, 'outline-exact')
+            for (let index = 0; index < 2; index += 1) {
+                store.messages.addImportedMessage(
+                    session.id, { role: 'user', content: { type: 'text', text: `Prompt ${index}` } }, `row-${index}`, 1_000
+                )
+            }
+
+            const page = await makeService(store).getConversationOutline(session.id, { limit: 2, before: null, query: null })
+            expect(page.items.map((item) => item.label)).toEqual(['Prompt 1', 'Prompt 0'])
+            expect(page.nextBefore).toBeNull()
+        })
+
+        it('keeps paging when a page fills on the oldest row of a scan batch', async () => {
+            const store = makeStore()
+            const session = makeSession(store, 'outline-batch-edge')
+            for (let index = 0; index < 201; index += 1) {
+                const content = index < 2
+                    ? { role: 'user', content: { type: 'text', text: `Prompt ${index}` } }
+                    : { role: 'agent', content: { type: 'text', text: 'reply' } }
+                store.messages.addImportedMessage(session.id, content, `row-${index}`, 1_000 + index)
+            }
+
+            const page = await makeService(store).getConversationOutline(session.id, { limit: 1, before: null, query: null })
+            expect(page.items.map((item) => item.label)).toEqual(['Prompt 1'])
+            expect(page.nextBefore).not.toBeNull()
+        })
+
+        it('stops reading the session once the request is aborted', async () => {
+            const store = makeStore()
+            const { session } = seedOutlineSession(store, 'outline-abort', 1_000)
+            const controller = new AbortController()
+            const scan = spyOn(store.messages, 'getMessagesByPosition')
+            const page = makeService(store).getConversationOutline(session.id, {
+                limit: 20, before: null, query: 'no such prompt', signal: controller.signal
+            })
+            controller.abort()
+            await page
+            expect(scan).toHaveBeenCalledTimes(1)
+        })
+
+        it('leaves out prompts that are still waiting to be invoked', async () => {
+            const store = makeStore()
+            const session = makeSession(store, 'outline-queued')
+            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'done' } }, 'done')
+            store.messages.markMessagesInvoked(session.id, ['done'], 2_000)
+            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'waiting' } }, 'waiting')
+
+            const page = await makeService(store).getConversationOutline(session.id, { limit: 20, before: null, query: null })
+            expect(page.items.map((item) => item.label)).toEqual(['done'])
+            expect(page.items[0]!.position.at).toBe(2_000)
+        })
+
+        it('searches the whole prompt text, ignoring case and whitespace runs', async () => {
+            const store = makeStore()
+            const session = makeSession(store, 'outline-search')
+            const texts = [`${'filler '.repeat(60)}\nFix the\n  Login  form`, 'fix the logout form', 'unrelated']
+            texts.forEach((text, index) => store.messages.addImportedMessage(
+                session.id, { role: 'user', content: { type: 'text', text } }, `row-${index}`, 1_000 + index
+            ))
+
+            const page = await makeService(store).getConversationOutline(session.id, {
+                limit: 20, before: null, query: ' the  LOGIN form '
+            })
+            expect(page.items.map((item) => item.position.at)).toEqual([1_000])
+            expect(page.nextBefore).toBeNull()
+
+            const wildcard = await makeService(store).getConversationOutline(session.id, {
+                limit: 20, before: null, query: 'fix*form'
+            })
+            expect(wildcard.items.map((item) => item.label)).toEqual(['fix the logout form'])
+        })
+    })
+
     it('includes pending local messages without changing the context pagination cursor', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-context-pending')

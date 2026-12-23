@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
+import { ConversationOutlineQuerySchema, MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
@@ -55,6 +55,34 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
         }
 
         return c.json(engine.getMessageContext(sessionResult.sessionId, c.req.param('messageId')))
+    })
+
+    app.get('/sessions/:id/outline', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) {
+            return engine
+        }
+
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) {
+            return sessionResult
+        }
+
+        const parsed = ConversationOutlineQuerySchema.safeParse(c.req.query())
+        if (!parsed.success) {
+            return c.json({
+                error: 'Invalid query',
+                code: 'invalid_outline_query',
+                issues: parsed.error.flatten()
+            }, 400)
+        }
+
+        return c.json(await engine.getConversationOutline(sessionResult.sessionId, {
+            limit: parsed.data.limit,
+            before: parsed.data.before ?? null,
+            query: parsed.data.q ?? null,
+            signal: c.req.raw.signal
+        }))
     })
 
     app.delete('/sessions/:id/messages/:messageId', async (c) => {

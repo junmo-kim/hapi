@@ -224,6 +224,18 @@ export type MessageContextResponse = {
     }
 }
 
+/** One page of a session's user prompts, newest first, independent of the chat window. */
+export type ConversationOutlineResponse = {
+    items: Array<{
+        messageId: string
+        label: string
+        createdAt: number
+        position: { at: number; seq: number }
+    }>
+    /** `<at>:<seq>` cursor for the next older page; null at the start of the session. */
+    nextBefore: string | null
+}
+
 export type MachinesResponse = { machines: Machine[] }
 
 export type SpawnResponse =
@@ -836,6 +848,15 @@ export const MessagesQuerySchema = z.object({
     })
 
 export type MessagesQuery = z.infer<typeof MessagesQuerySchema>
+
+export const ConversationOutlineQuerySchema = z.object({
+    before: z.string().regex(/^\d{1,15}:\d{1,15}$/).transform((value) => {
+        const [at, seq] = value.split(':').map(Number)
+        return { at: at!, seq: seq! }
+    }).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    q: z.string().optional()
+})
 
 
 export const SendMessageRequestSchema = z.object({

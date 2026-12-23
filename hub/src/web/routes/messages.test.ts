@@ -13,6 +13,7 @@ import { createMessagesRoutes } from './messages'
 
 type GetMessagesPage = SyncEngine['getMessagesPage']
 type GetMessageContext = SyncEngine['getMessageContext']
+type GetConversationOutline = SyncEngine['getConversationOutline']
 
 // TS note: engine is cast to unknown→SyncEngine so test helpers don't need to
 // satisfy the full SyncEngine shape (only the subset the route under test uses).
@@ -26,6 +27,7 @@ function createApp(opts: {
     sendMessage?: (sessionId: string, payload: unknown) => Promise<void>
     getMessagesPage?: GetMessagesPage
     getMessageContext?: GetMessageContext
+    getConversationOutline?: GetConversationOutline
     getQueuedState?: (sessionId: string, localIds: string[]) => {
         queuedLocalIds: string[]
         indeterminateLocalIds: string[]
@@ -78,6 +80,7 @@ function createApp(opts: {
         steerQueuedMessage: opts.steerQueuedMessage ?? (async () => ({ status: 'failed', error: 'Steer failed', localId: null })),
         getMessagesPage,
         getMessageContext,
+        getConversationOutline: opts.getConversationOutline,
     } as unknown as SyncEngine
 
     const app = new Hono<WebAppEnv>()
@@ -237,6 +240,43 @@ describe('GET /api/sessions/:id/messages/:messageId/context', () => {
         expect(response.status).toBe(200)
         expect(await response.json()).toBeNull()
     })
+})
+
+describe('GET /api/sessions/:id/outline', () => {
+    it('passes the cursor, limit and search text through', async () => {
+        const calls: unknown[] = []
+        const page = {
+            items: [{ messageId: 'm1', label: 'Fix it', createdAt: 5, position: { at: 6, seq: 7 } }],
+            nextBefore: '6:7'
+        }
+        const { app } = createApp({
+            getConversationOutline: async (sessionId, options) => {
+                calls.push({ sessionId, options })
+                return page
+            }
+        })
+
+        const response = await app.request('/api/sessions/session-1/outline?before=1000:12&limit=5&q=fix%20it')
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual(page)
+        await app.request('/api/sessions/session-1/outline')
+
+        expect(calls).toEqual([
+            { sessionId: 'session-1', options: { before: { at: 1_000, seq: 12 }, limit: 5, query: 'fix it', signal: expect.any(AbortSignal) } },
+            { sessionId: 'session-1', options: { before: null, limit: 20, query: null, signal: expect.any(AbortSignal) } }
+        ])
+    })
+
+    it.each(['before=12', 'before=a:b', 'before=1:2:3', 'limit=0', 'limit=101', 'limit=x'])(
+        'rejects a malformed query (%s)',
+        async (query) => {
+            const { app } = createApp({ getConversationOutline: async () => ({ items: [], nextBefore: null }) })
+
+            const response = await app.request(`/api/sessions/session-1/outline?${query}`)
+            expect(response.status).toBe(400)
+            expect(await response.json()).toMatchObject({ code: 'invalid_outline_query' })
+        }
+    )
 })
 
 // ---------------------------------------------------------------------------

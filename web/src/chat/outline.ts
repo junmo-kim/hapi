@@ -1,3 +1,4 @@
+import { conversationOutlineLabel } from '@hapi/protocol/conversationOutline'
 import type { ChatBlock, UserTextBlock } from '@/chat/types'
 
 export type ConversationOutlineItem = {
@@ -8,27 +9,12 @@ export type ConversationOutlineItem = {
     createdAt: number
 }
 
-const MAX_OUTLINE_LABEL_LENGTH = 96
-
-function collapseWhitespace(value: string): string {
-    return value.replace(/\s+/g, ' ').trim()
-}
-
-export function truncateOutlineLabel(value: string, maxLength = MAX_OUTLINE_LABEL_LENGTH): string {
-    const normalized = collapseWhitespace(value)
-    if (normalized.length <= maxLength) {
-        return normalized
-    }
-    return `${normalized.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`
-}
-
 function userBlockToOutlineItem(block: UserTextBlock): ConversationOutlineItem {
-    const label = truncateOutlineLabel(block.text) || 'Empty message'
     return {
         id: `outline:user-text:${block.id}`,
         targetMessageId: `user-text:${block.id}`,
         kind: 'user',
-        label,
+        label: conversationOutlineLabel(block.text),
         createdAt: block.createdAt
     }
 }

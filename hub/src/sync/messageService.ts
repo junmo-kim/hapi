@@ -12,7 +12,13 @@ import {
     unwrapRoleWrappedRecordEnvelope
 } from '@hapi/protocol/messages'
 import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject, isSessionReceiptMessageLocalId } from '@hapi/protocol'
+import {
+    conversationOutlineLabel,
+    getConversationOutlineText,
+    matchesOutlineQuery
+} from '@hapi/protocol/conversationOutline'
 import type {
+    ConversationOutlineResponse,
     MessageContextResponse,
     MessageDeliveryMode,
     MessagesResponse,
@@ -34,6 +40,7 @@ type MessagePosition = { at: number; seq: number }
 // can request older pages when the user needs more context.
 const MESSAGE_CONTEXT_BEFORE_LIMIT = 20
 const MESSAGE_CONTEXT_AFTER_LIMIT = 20
+const OUTLINE_SCAN_BATCH = 200
 const TOOL_CALL_TARGET_PREFIX = 'tool-call:'
 /**
  * localId prefix for peer submissions (`hapi ping-peer` / MCP `ping_peer`).
@@ -306,6 +313,44 @@ export class MessageService {
                 snapshotHeadAt: snapshotHead?.at ?? null,
                 hasMore: this.store.messages.getMessagesByPosition(sessionId, 1, oldestPosition).length > 0
             }
+        }
+    }
+
+    /**
+     * User prompts newest first. Rows may be compressed, so SQL cannot select
+     * them by role: walk back through history in batches until the page fills,
+     * yielding between batches because a search may scan the whole session.
+     */
+    async getConversationOutline(
+        sessionId: string,
+        options: { limit: number; before: MessagePosition | null; query: string | null; signal?: AbortSignal }
+    ): Promise<ConversationOutlineResponse> {
+        const items: ConversationOutlineResponse['items'] = []
+        let cursor = options.before ?? undefined
+
+        while (true) {
+            const rows = this.store.messages.getMessagesByPosition(sessionId, OUTLINE_SCAN_BATCH, cursor)
+            for (let index = rows.length - 1; index >= 0; index -= 1) {
+                const row = rows[index]!
+                const text = getConversationOutlineText(row)
+                if (text === null || !matchesOutlineQuery(text, options.query ?? '')) continue
+                const position = messagePosition(row)
+                items.push({
+                    messageId: row.id,
+                    label: conversationOutlineLabel(text),
+                    createdAt: row.createdAt,
+                    position
+                })
+                if (items.length < options.limit) continue
+                const hasOlder = index > 0
+                    || this.store.messages.getMessagesByPosition(sessionId, 1, position).length > 0
+                return { items, nextBefore: hasOlder ? `${position.at}:${position.seq}` : null }
+            }
+            if (rows.length < OUTLINE_SCAN_BATCH) return { items, nextBefore: null }
+            cursor = messagePosition(rows[0]!)
+            await new Promise((resolve) => setImmediate(resolve))
+            // The client left, for example because the search text changed.
+            if (options.signal?.aborted) return { items, nextBefore: null }
         }
     }
 

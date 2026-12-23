@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { truncateOutlineLabel } from '@hapi/protocol/conversationOutline'
 import type { AgentEvent, ChatBlock } from '@/chat/types'
 import {
     buildConversationOutline,
     findConversationMessageAnchor,
-    findConversationMessageTextRange,
-    truncateOutlineLabel
+    findConversationMessageTextRange
 } from '@/chat/outline'
 
 function userBlock(
