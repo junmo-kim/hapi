@@ -26,7 +26,6 @@ import type { SuggestionHandler, Suggestion } from '@/hooks/useActiveSuggestions
 import { normalizeDecryptedMessage } from '@/chat/normalize'
 import { reduceChatBlocks } from '@/chat/reducer'
 import { reconcileChatBlocks } from '@/chat/reconcile'
-import { buildConversationOutline } from '@/chat/outline'
 import { buildVisibleChatBlocks, isToolGroupBlock, type ToolGroupBlock, type VisibleChatBlock, visibleBlockRole } from '@/chat/toolGroups'
 import { filterConciseChatBlocks } from '@/chat/conciseView'
 import { getAssistantResponseGroups, hasUnambiguousResponseOwner, responseBlockKey, responseBlockIdentity, responseGroupIdentity } from '@/chat/responseGroups'
@@ -1948,11 +1947,6 @@ function SessionChatInner(props: SessionChatProps) {
     // tool_result pair is one card.
     const unseenCount = useUnseenBlockCount(props.viewMode, visibleBlocks)
 
-    const outlineItems = useMemo(
-        () => buildConversationOutline(reconciled.blocks),
-        [reconciled.blocks]
-    )
-
     // Permission mode change handler
     const handlePermissionModeChange = useCallback(async (mode: PermissionMode) => {
         try {
@@ -2534,7 +2528,6 @@ function SessionChatInner(props: SessionChatProps) {
                         historyVersion={props.historyVersion}
                         forceScrollToken={forceScrollToken}
                         outlineOpen={outlineOpen}
-                        outlineItems={outlineItems}
                         onOutlineOpenChange={setOutlineOpen}
                         initialTargetMessageId={pendingMessageTarget?.messageId ?? props.initialTargetMessageId}
                         initialTargetMessageQuery={pendingMessageTarget ? undefined : props.initialTargetMessageQuery}

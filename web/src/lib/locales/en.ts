@@ -465,10 +465,10 @@ export default {
   'session.conciseView.disable': 'Show full conversation',
   'session.outline.title': 'Outline',
   'session.outline.loadOlder': 'Load earlier',
-  'session.outline.empty': 'No outline items in loaded messages',
+  'session.outline.empty': 'No prompts in this conversation yet',
+  'session.outline.loadFailed': 'Could not load the outline',
   'session.outline.searchPlaceholder': 'Search outline',
   'session.outline.searchLabel': 'Search outline items',
-  'session.outline.searchResults': '{matched} of {total} items',
   'session.outline.noSearchResults': 'No matching outline items',
 
   // Session actions

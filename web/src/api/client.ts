@@ -23,6 +23,7 @@ import type {
     CopilotAgentMode,
     FileSearchResponse,
     MachinesResponse,
+    ConversationOutlineResponse,
     MessageContextResponse,
     MessagesResponse,
     ClaudeImportSessionsResponse,
@@ -851,6 +852,21 @@ export class ApiClient {
     async getMessageContext(sessionId: string, messageId: string): Promise<MessageContextResponse | null> {
         return await this.request<MessageContextResponse | null>(
             `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/context`
+        )
+    }
+
+    async getConversationOutline(
+        sessionId: string,
+        options: { before?: string; q?: string },
+        signal?: AbortSignal
+    ): Promise<ConversationOutlineResponse> {
+        const params = new URLSearchParams()
+        if (options.before) params.set('before', options.before)
+        if (options.q) params.set('q', options.q)
+        const qs = params.toString()
+        return await this.request<ConversationOutlineResponse>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/outline${qs ? `?${qs}` : ''}`,
+            { signal }
         )
     }
 

@@ -340,10 +340,10 @@ export default {
   'session.conciseView.disable': 'Показать весь диалог',
   'session.outline.title': 'План',
   'session.outline.loadOlder': 'Загрузить более ранние',
-  'session.outline.empty': 'В загруженных сообщениях нет элементов плана',
+  'session.outline.empty': 'В этом диалоге пока нет запросов',
+  'session.outline.loadFailed': 'Не удалось загрузить план',
   'session.outline.searchPlaceholder': 'Поиск по плану',
   'session.outline.searchLabel': 'Поиск элементов плана',
-  'session.outline.searchResults': '{matched} из {total} элементов',
   'session.outline.noSearchResults': 'Нет подходящих элементов плана',
 
   // Действия с сессией

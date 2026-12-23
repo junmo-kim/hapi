@@ -87,7 +87,6 @@ function renderThread(
                     historyVersion={0}
                     forceScrollToken={forceScrollToken}
                     outlineOpen={false}
-                    outlineItems={[]}
                     onOutlineOpenChange={vi.fn()}
                 />
             </I18nProvider>
@@ -210,7 +209,6 @@ function renderSearchThread(options: {
                     historyVersion={options.historyVersion}
                     forceScrollToken={0}
                     outlineOpen={false}
-                    outlineItems={[]}
                     onOutlineOpenChange={vi.fn()}
                     initialTargetMessageId={targetMessageId ?? undefined}
                     initialTargetMessageQuery={options.initialTargetMessageQuery}
@@ -435,7 +433,6 @@ describe('cached re-entry first frame', () => {
                         historyVersion={0}
                         forceScrollToken={0}
                         outlineOpen={false}
-                        outlineItems={[]}
                         onOutlineOpenChange={vi.fn()}
                     />
                 </I18nProvider>
@@ -1345,7 +1342,6 @@ function createSwitchThreadRenderer(initialProps: SwitchThreadProps) {
                     historyVersion={props.historyVersion}
                     forceScrollToken={0}
                     outlineOpen={false}
-                    outlineItems={[]}
                     onOutlineOpenChange={vi.fn()}
                 />
             </I18nProvider>
@@ -1839,7 +1835,6 @@ describe('cached re-entry tail-sync indicator', () => {
                         historyVersion={0}
                         forceScrollToken={0}
                         outlineOpen={false}
-                        outlineItems={[]}
                         onOutlineOpenChange={vi.fn()}
                     />
                 </I18nProvider>
@@ -1909,7 +1904,6 @@ describe('HappyThread gentle upward scroll', () => {
                         historyVersion={0}
                         forceScrollToken={0}
                         outlineOpen={false}
-                        outlineItems={[]}
                         onOutlineOpenChange={vi.fn()}
                     />
                 </I18nProvider>
@@ -1988,7 +1982,6 @@ describe('HappyThread gentle upward scroll', () => {
                         historyVersion={0}
                         forceScrollToken={0}
                         outlineOpen={false}
-                        outlineItems={[]}
                         onOutlineOpenChange={vi.fn()}
                     />
                 </I18nProvider>

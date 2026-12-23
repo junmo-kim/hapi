@@ -409,10 +409,10 @@ export default {
   'session.conciseView.disable': '会話をすべて表示',
   'session.outline.title': 'アウトライン',
   'session.outline.loadOlder': '以前のものを読み込む',
-  'session.outline.empty': '読み込み済みのメッセージにアウトライン項目はありません',
+  'session.outline.empty': 'この会話にはまだプロンプトがありません',
+  'session.outline.loadFailed': 'アウトラインを読み込めませんでした',
   'session.outline.searchPlaceholder': 'アウトラインを検索',
   'session.outline.searchLabel': 'アウトライン項目を検索',
-  'session.outline.searchResults': '{total} 件中 {matched} 件',
   'session.outline.noSearchResults': '一致するアウトライン項目はありません',
 
   // セッション操作

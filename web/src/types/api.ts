@@ -53,6 +53,7 @@ export type {
     AuthResponse,
     ClaudeModelSummary,
     ClaudeModelsResponse,
+    ConversationOutlineResponse,
     MachinesResponse,
     MessageContextResponse,
     MessagesResponse,

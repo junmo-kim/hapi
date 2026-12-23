@@ -20,6 +20,12 @@ vi.mock('@assistant-ui/react-markdown', async (importOriginal) => ({
 
 vi.mock('@assistant-ui/react', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@assistant-ui/react')>()
+    const { useHappyChatContext } = await import('@/components/AssistantChat/context')
+    // Tool group cards load earlier history through the chat context.
+    const LoadEarlier = () => {
+        const { loadOlderMessagesPreservingScroll } = useHappyChatContext()
+        return <button type="button" onClick={() => { void loadOlderMessagesPreservingScroll() }}>load earlier</button>
+    }
     return {
         ...actual,
         useAuiState: (selector: (state: unknown) => unknown) => selector({ thread: { extras: runtime.extras } }),
@@ -31,9 +37,10 @@ vi.mock('@assistant-ui/react', async (importOriginal) => {
             // A joined reply is one row named after its first loaded part.
             Unstable_MessageById: ({ messageId }: { messageId: string }) => {
                 const parts = messageId.split(' ')
-                if (parts.length === 1) return <div id={`hapi-message-user-text:${messageId}`} data-test-message>{messageId}</div>
+                if (parts.length === 1) return <div id={`hapi-message-user-text:${messageId}`} data-test-message>{messageId}<LoadEarlier /></div>
                 return (
                     <div id={`hapi-message-agent-text:${parts[0]}`}>
+                        <LoadEarlier />
                         {parts.map((part) => <MessagePart key={part} part={part} />)}
                     </div>
                 )
@@ -156,7 +163,6 @@ function renderThread(initial: Partial<ThreadProps> = {}) {
                     historyVersion={runtime.extras.historyVersion}
                     forceScrollToken={0}
                     outlineOpen={false}
-                    outlineItems={[]}
                     {...spies}
                     {...current}
                 />
@@ -278,9 +284,8 @@ describe('reading down a window whose newest rows were trimmed', () => {
             thread.update({ hasMoreNewerMessages: false })
         }
         fireEvent.scroll(thread.viewport)
-        thread.update({ outlineOpen: true })
         await act(async () => {
-            fireEvent.click(thread.getByRole('button', { name: /load earlier/i }))
+            fireEvent.click(thread.getAllByRole('button', { name: 'load earlier' }).at(-1)!)
             await Promise.resolve()
         })
         expect(thread.onLoadMore).toHaveBeenCalledTimes(1)
@@ -304,14 +309,14 @@ describe('reading down a window whose newest rows were trimmed', () => {
     })
 
     it('does not page forward again on its own when loading earlier evicts the visible rows', async () => {
-        const thread = renderThread({ outlineOpen: true })
+        const thread = renderThread()
         thread.onLoadMore.mockImplementation(async (onBeforeApply) => {
             onBeforeApply?.(1)
             return { kind: 'applied', historyVersion: 1, hasMore: true, addedRenderableCount: 10 }
         })
         // Load earlier while still at the bottom of the conversation.
         await act(async () => {
-            fireEvent.click(thread.getByRole('button', { name: /load earlier/i }))
+            fireEvent.click(thread.getAllByRole('button', { name: 'load earlier' }).at(-1)!)
             await Promise.resolve()
         })
         expect(thread.onLoadMore).toHaveBeenCalledTimes(1)
@@ -351,14 +356,14 @@ describe('reading down a window whose newest rows were trimmed', () => {
 describe('reading up into the start of a reply', () => {
     it('keeps the reading row when older parts join the reply and the newest rows are trimmed', async () => {
         runtime.rows = [rows(1, 12).join(' '), ...rows(13, 20)]
-        const thread = renderThread({ outlineOpen: true })
+        const thread = renderThread()
         thread.onLoadMore.mockImplementation(async (onBeforeApply) => {
             onBeforeApply?.(1)
             return { kind: 'applied', historyVersion: 1, hasMore: true, addedRenderableCount: 10 }
         })
         thread.scrollTo(200)
         await act(async () => {
-            fireEvent.click(thread.getByRole('button', { name: /load earlier/i }))
+            fireEvent.click(thread.getAllByRole('button', { name: 'load earlier' })[0]!)
             await Promise.resolve()
         })
         expect(thread.topRow()).toBe('m3')
@@ -388,24 +393,30 @@ describe('reading a reply whose visible parts are only reasoning', () => {
 })
 
 describe('jumping to an outline entry', () => {
-    const item = (id: string) => ({
-        id: `outline:user-text:${id}`,
-        targetMessageId: `user-text:${id}`,
-        kind: 'user' as const,
-        label: `prompt ${id}`,
-        createdAt: 1
-    })
+    // Entries come from the hub list, whether or not the chat has loaded them.
+    const openOutline = async (ids: string[], props: Partial<ThreadProps> = {}) => {
+        const getConversationOutline = vi.fn().mockResolvedValue({
+            items: ids.map((id, index) => ({
+                messageId: id, label: `prompt ${id}`, createdAt: 1, position: { at: 1, seq: index + 1 }
+            })),
+            nextBefore: null
+        })
+        const api = { getHubSettings: vi.fn().mockResolvedValue({}), getConversationOutline } as unknown as ApiClient
+        const thread = renderThread({ outlineOpen: true, api, ...props })
+        await settle(50)
+        return thread
+    }
+    const settle = async (ms: number) => {
+        await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    }
     const flush = () => act(async () => {
         await Promise.resolve()
         await Promise.resolve()
         await Promise.resolve()
     })
-    const settle = async (ms: number) => {
-        await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
-    }
 
     it('loads the context once and lands on the target without walking older pages', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('m-500')] })
+        const thread = await openOutline(['m-500'])
         let contextLoaded!: (loaded: boolean) => void
         thread.onLoadMessageContext.mockImplementation(() => new Promise((resolve) => { contextLoaded = resolve }))
 
@@ -428,7 +439,7 @@ describe('jumping to an outline entry', () => {
     })
 
     it('does not re-enter tail mode from a programmatic scroll while the jump holds the viewport', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('m-500')] })
+        const thread = await openOutline(['m-500'])
         thread.onViewModeChange.mockClear()
         let contextLoaded!: (loaded: boolean) => void
         thread.onLoadMessageContext.mockImplementation(() => new Promise((resolve) => { contextLoaded = resolve }))
@@ -448,7 +459,7 @@ describe('jumping to an outline entry', () => {
     })
 
     it('scrolls straight to a target that is already rendered', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('m3')] })
+        const thread = await openOutline(['m3'])
         fireEvent.click(thread.getByRole('button', { name: /prompt m3/ }))
         await settle(2_000)
 
@@ -458,7 +469,7 @@ describe('jumping to an outline entry', () => {
     })
 
     it('lands on a rendered row that is found through its source id wrapper', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('m3')] })
+        const thread = await openOutline(['m3'])
         // A grouped/joined card may render the source row under a different
         // DOM id while carrying the source message id as data, the same way
         // search resolves a rendered target.
@@ -473,7 +484,7 @@ describe('jumping to an outline entry', () => {
     })
 
     it('keeps only the last of two quick clicks', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('m-500'), item('m3')] })
+        const thread = await openOutline(['m-500', 'm3'])
         let contextLoaded!: (loaded: boolean) => void
         thread.onLoadMessageContext.mockImplementation(() => new Promise((resolve) => { contextLoaded = resolve }))
 
@@ -488,7 +499,7 @@ describe('jumping to an outline entry', () => {
     })
 
     it('waits for the initial sync, then jumps', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('m-500')], isSyncingTail: true })
+        const thread = await openOutline(['m-500'], { isSyncingTail: true })
         fireEvent.click(thread.getByRole('button', { name: /prompt m-500/ }))
         await settle(1_000)
         expect(thread.onLoadMessageContext).not.toHaveBeenCalled()
@@ -507,7 +518,7 @@ describe('jumping to an outline entry', () => {
     })
 
     it('gives up after the bounded retries and hands the viewport back', async () => {
-        const thread = renderThread({ outlineOpen: true, outlineItems: [item('gone')] })
+        const thread = await openOutline(['gone'])
         thread.onLoadMessageContext.mockResolvedValue(false)
         fireEvent.click(thread.getByRole('button', { name: /prompt gone/ }))
         await settle(2_000)
