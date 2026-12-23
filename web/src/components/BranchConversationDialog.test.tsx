@@ -79,9 +79,9 @@ describe('BranchConversationDialog', () => {
         )
     })
     it('shows a hub rejection when a branch request reaches the dialog', async () => {
-        mount(vi.fn().mockRejectedValue(new Error('A Claude rewind is pending; send a message to settle it first')))
+        mount(vi.fn().mockRejectedValue(new Error('A rewind is pending; send a message to settle it first')))
         fireEvent.change(screen.getByLabelText('First instruction in the new branch'), { target: { value: 'Continue' } })
         fireEvent.click(screen.getByRole('button', { name: 'Create branch' }))
-        expect(await screen.findByRole('alert')).toHaveTextContent('A Claude rewind is pending; send a message to settle it first')
+        expect(await screen.findByRole('alert')).toHaveTextContent('A rewind is pending; send a message to settle it first')
     })
 })

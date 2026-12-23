@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
 import type { ApiSessionClient } from '@/api/apiSession';
+import type { Metadata } from '@/api/types';
 import { SESSION_KEEP_ALIVE_INTERVAL_MS } from '@/api/keepAlive';
 import { logger } from '@/ui/logger';
 import { withRetry } from '@/utils/time';
@@ -12,7 +13,7 @@ import { normalizeCodexModel } from '@/modules/common/codexModels';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { withNativeSessionId } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
-import { ImplementCodexPlanRequestSchema, type ImplementCodexPlanResult } from '@hapi/protocol/apiTypes';
+import { ImplementCodexPlanRequestSchema, type ImplementCodexPlanResult, type RewindConversationRpcResult } from '@hapi/protocol/apiTypes';
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
 import type { SkillMetadata } from '../appServerTypes';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '../utils/buildHapiMcpBridge';
@@ -30,6 +31,9 @@ import { initializeSharedClient, type SharedLaunchOptions } from './launch';
 import { inheritedSandbox, settingsMatch } from './settings';
 import { planImplementationMessageId, planProposalForItem, planProposalForTurn } from './plan';
 
+const REWIND_PERSIST_TIMEOUT_MS = 15_000;
+
+type RewindIntent = NonNullable<Metadata['claudeRewind']>;
 type RuntimeSettings = NonNullable<Parameters<ApiSessionClient['keepAlive']>[2]>;
 export type RootHost = {
     directory: string; generation: string; endpoint: string; token?: string;
@@ -75,6 +79,8 @@ export class SharedCodexRoot {
     private steeringActive: boolean | undefined;
     private turnRevision = 0;
     private settingsRevision = 0;
+    /** Pending while a rewind runs. A turn started meanwhile would be dropped with the old ones, so starts wait for it. */
+    rewindGate?: Promise<void>;
     private refreshing?: Promise<void>;
     private interrupted = false;
     private closed = false;
@@ -151,6 +157,7 @@ export class SharedCodexRoot {
                 await this.bound;
                 if (this.closed || this.stopping) return;
                 if (this.host.attached) await this.refresh();
+                await this.settleRewind();
                 if (this.closed || this.stopping) return;
                 const id = localId ?? randomUUID();
                 const text = formatMessageWithAttachments(message.content.text, message.content.attachments);
@@ -231,6 +238,7 @@ export class SharedCodexRoot {
     private async submitQuestionAnswer(threadId: string, text: string, clientUserMessageId: string): Promise<void> {
         if (this.closed || this.stopping) throw new Error('Codex execution is stopping');
         const operation = (async () => {
+            await this.rewindGate;
             const thread = threadId === this.threadId ? undefined : await this.readThread(threadId);
             if (this.host.attached) {
                 if (thread) await this.host.validateHistory?.(threadId, thread);
@@ -303,9 +311,9 @@ export class SharedCodexRoot {
             (threadId, item) => this.asyncQuestions.observeItem(threadId, item));
         this.session.updateMetadata(metadata => ({ ...withNativeSessionId(metadata, 'codex', threadId), capabilities: {
             ...metadata.capabilities, concurrentClients: true, terminal: !this.host.attached,
-            // In-place rewind needs a native + hub commit barrier. Do not
-            // advertise a destructive operation we cannot make atomic yet.
-            conversationHistory: { forkCurrent: !this.host.attached, forkAtMessage: !this.host.attached, forkLatestCompleted: false, rewindToMessage: false, forkPreview: true }
+            // Codex reverts turns only in paginated threads.
+            conversationHistory: { forkCurrent: !this.host.attached, forkAtMessage: !this.host.attached, forkLatestCompleted: false,
+                rewindToMessage: !this.host.attached && record(response.thread).historyMode === 'paginated', forkPreview: true }
         } }));
         this.session.updateAgentState(state => ({ ...state, controlledByUser: false, startingMode: undefined, codexPlanProposalId: null, codexCompactionPendingMessageIds: [], requests: {},
             completedRequests: { ...state.completedRequests, ...Object.fromEntries(Object.entries(state.requests ?? {}).map(([id, request]) =>
@@ -318,6 +326,8 @@ export class SharedCodexRoot {
         }
         this.acceptSettings(response); this.acceptSettings(this.host.settingsFor(threadId) ?? {});
         await this.captureLegacyTurns();
+        this.session.onMetadataApplied(() => this.clearSettledRewind());
+        await this.settleRewind();
         if (!this.host.attached) await this.projectHistory(this.projection, response.thread);
         await this.refresh(); await this.refreshChildren(true);
     }
@@ -576,7 +586,7 @@ export class SharedCodexRoot {
                     await this.client.request('thread/resume', { threadId: id, excludeTurns: true });
                 }
                 if (replayHistory) {
-                    projection.reset(); await this.projectHistory(projection, await this.readThread(id));
+                    projection.reset(); await this.projectHistory(projection, await this.withoutRevertedWork(await this.readThread(id)));
                 }
             } catch (error) {
                 if (this.host.attached) throw error;
@@ -588,6 +598,7 @@ export class SharedCodexRoot {
     async nativeQueueMutation(method: string, params: unknown): Promise<unknown> {
         await this.bound;
         if (this.closed || this.stopping) throw new Error('Codex execution is stopping');
+        await this.rewindGate;
         return this.queue.nativeMutation(method, record(params));
     }
     replaySettings(): Array<{ method: string; params: unknown }> {
@@ -612,7 +623,7 @@ export class SharedCodexRoot {
                     const observedSettings = this.settingsRevision !== settingsRevision;
                     this.acceptSettings(response);
                     if (!observedSettings) this.acceptSettings(this.host.settingsFor(this.threadId) ?? {});
-                    this.projection.reset(); await this.refresh(); this.queue.replay(); await this.refreshChildren(true);
+                    this.projection.reset(); await this.settleRewind(); await this.refresh(); this.queue.replay(); await this.refreshChildren(true);
                     return;
                 } catch (error) {
                     this.permissions.close();
@@ -846,8 +857,13 @@ export class SharedCodexRoot {
             await child.initialSettings({ collaborationMode: this.settings.collaborationMode });
             return { nativeSessionId: child.threadId, sessionId: child.session.sessionId };
         });
-        rpc.registerHandler(RPC_METHODS.RewindConversation, async () => {
-            throw new Error('In-place rewind is not supported for concurrent Codex clients; fork at the message instead');
+        rpc.registerHandler(RPC_METHODS.RewindConversation, raw => {
+            const { messageLocalId, discardedThroughSeq } = z.object({ messageLocalId: z.string().min(1),
+                discardedThroughSeq: z.number().int().nonnegative().optional() }).parse(raw);
+            // Ordered with prompt delivery, so no HAPI prompt starts a turn between the check and the revert.
+            const result = this.work.catch(() => {}).then(() => this.rewind(messageLocalId, discardedThroughSeq));
+            this.work = result.catch(() => {});
+            return result;
         });
         rpc.registerHandler(RPC_METHODS.PreviewForkBoundary, async raw => {
             const { mode, messageLocalId } = z.object({ mode: z.enum(['current', 'message', 'latestCompleted']),
@@ -935,6 +951,116 @@ export class SharedCodexRoot {
         const boundaryId = firstId ? this.queue.originalBoundaryId(firstId, first?.content) : undefined;
         if (boundaryId !== localId) throw new Error('Cannot cut inside a steered native turn. Select its first message.');
         return thread;
+    }
+    private async rewind(messageLocalId: string, discardedThroughSeq?: number): Promise<RewindConversationRpcResult> {
+        const running = this.dropTurnsFrom(messageLocalId, discardedThroughSeq);
+        this.rewindGate = running.then(() => undefined, () => undefined);
+        try { return await running; }
+        finally { this.rewindGate = undefined; }
+    }
+    /**
+     * Drops the message's turn and every later one. Codex may refuse, and the
+     * hub cuts its transcript from the saved intent alone. So the intent is
+     * saved as pending first, and the hub may use it only after Codex has
+     * dropped the turns.
+     */
+    private async dropTurnsFrom(messageLocalId: string, discardedThroughSeq?: number): Promise<RewindConversationRpcResult> {
+        const rejected = (error: unknown) => ({ success: false as const, outcome: 'rejected' as const,
+            error: error instanceof Error ? error.message : String(error) });
+        if (this.closed || this.stopping) return rejected('Codex execution is stopping');
+        if (this.session.getMetadata()?.claudeRewind) return rejected('A rewind is already pending');
+        // A turn that already started counts as busy.
+        await this.notifications;
+        const beforeTurnId = this.projection.turnFor(messageLocalId);
+        if (!beforeTurnId) return rejected('No native history point for this message');
+        let turns: Record<string, unknown>[];
+        try {
+            const thread = await this.assertBoundary(messageLocalId, beforeTurnId);
+            turns = (Array.isArray(thread.turns) ? thread.turns : []).map(record);
+            if ((await this.queue.list()).length) return rejected('Session has queued messages');
+        } catch (error) {
+            return rejected(error);
+        }
+        if (this.currentTurn || turns.some(turn => turn.status === 'inProgress')) return rejected('Session is busy');
+        const index = turns.findIndex(turn => turn.id === beforeTurnId);
+        const intent: RewindIntent = {
+            targetLocalId: messageLocalId, truncateFromLocalId: messageLocalId,
+            keepBoundary: string(turns[index - 1]?.id) ?? this.threadId,
+            droppedPrompts: turns.slice(index).map(turn => String(turn.id)),
+            nativePending: true,
+            ...(discardedThroughSeq === undefined ? {} : { discardedThroughSeq })
+        };
+        this.session.updateMetadata(metadata => ({ ...metadata, claudeRewind: intent }));
+        const saved = await this.session.flushMetadata(REWIND_PERSIST_TIMEOUT_MS);
+        // The hub ignores the intent of a session it has marked diverged, which
+        // it does when the request is lost before the intent arrives.
+        if (!saved || this.session.getMetadata()?.conversationHistoryDiverged) {
+            this.removeRewindIntent();
+            return rejected('Rewind intent could not be persisted');
+        }
+        // A terminal turn sent just before the rewind may have started since.
+        await this.notifications;
+        if (this.currentTurn) {
+            this.removeRewindIntent();
+            return rejected('Session is busy');
+        }
+        try {
+            await this.client.request('thread/revert', { threadId: this.threadId, beforeTurnId });
+        } catch (error) {
+            // Only the reply may be lost. If the turns can't be read either, the
+            // intent stays pending and the next prompt or reconnect settles it.
+            const remaining = await this.nativeTurns().catch(() => { throw error; });
+            if (remaining.some(turn => turn.id === beforeTurnId)) {
+                this.removeRewindIntent();
+                return rejected(error);
+            }
+        }
+        this.commitRewind(intent);
+        if (!await this.session.flushMetadata(REWIND_PERSIST_TIMEOUT_MS)) logger.debug('[Codex shared] finished rewind is not saved yet');
+        await this.refresh().catch(error => logger.debug('[Codex shared] refresh after rewind failed', error));
+        return { success: true, truncateFromLocalId: messageLocalId };
+    }
+    /** Finishes or removes the intent of an interrupted rewind. Nothing may project history or start a turn before it. */
+    private async settleRewind(): Promise<void> {
+        const intent = this.session.getMetadata()?.claudeRewind;
+        if (!intent || this.host.attached) return;
+        if (intent.nativePending && (await this.nativeTurns()).some(turn => turn.id === intent.droppedPrompts[0])) {
+            this.removeRewindIntent();
+            return;
+        }
+        this.commitRewind(intent);
+        this.clearSettledRewind();
+    }
+    /** Codex has dropped the turns: hide them here and let the hub cut its transcript. */
+    private commitRewind({ nativePending, ...intent }: RewindIntent): void {
+        this.projection.discardTurns(intent.droppedPrompts);
+        if (nativePending) this.session.updateMetadata(metadata => ({ ...metadata, claudeRewind: intent }));
+    }
+    private clearSettledRewind(): void {
+        if (this.session.getMetadata()?.claudeRewind?.hubCutApplied) this.removeRewindIntent();
+    }
+    private removeRewindIntent(): void {
+        this.session.updateMetadata(({ claudeRewind: _removed, ...metadata }) => metadata);
+    }
+    private async nativeTurns(): Promise<Record<string, unknown>[]> {
+        const turns: Record<string, unknown>[] = []; let cursor: string | undefined;
+        do {
+            const page = record(await this.client.request('thread/turns/list', {
+                threadId: this.threadId, cursor, sortDirection: 'asc', itemsView: 'notLoaded'
+            }));
+            if (!Array.isArray(page.data)) throw new Error('Invalid Codex history');
+            turns.push(...page.data.map(record)); cursor = string(page.nextCursor);
+        } while (cursor);
+        return turns;
+    }
+    /** Codex keeps the turns of a child agent when the root turn that started them is reverted. */
+    private async withoutRevertedWork(child: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const turns = Array.isArray(child.turns) ? child.turns.map(record) : [];
+        if (!this.session.getMetadata()?.capabilities?.conversationHistory?.rewindToMessage
+            || !turns.some(turn => string(turn.rootTurnId))) return child;
+        // Read after the child, so the root turn of its newest work is included.
+        const roots = new Set((await this.nativeTurns()).flatMap(turn => [turn.id, turn.rootTurnId]));
+        return { ...child, turns: turns.filter(turn => !string(turn.rootTurnId) || roots.has(turn.rootTurnId)) };
     }
     freshParams(): Record<string, unknown> {
         const sandbox = inheritedSandbox(this.settingsNative);

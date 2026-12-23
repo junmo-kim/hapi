@@ -180,7 +180,8 @@ Codex configuration restrictions above do not apply to these sessions.
 Shared `/clear` has no global `supersededBySessionId` change; clients other than
 the caller stay on the original thread. Fork may return an already-bound shared
 child; the hub must not spawn a second engine. Use advertised history
-capabilities: shared Codex currently supports fork, not in-place rewind.
+capabilities: shared Codex offers in-place rewind only for threads with paginated
+history, and never for attached desktop threads.
 
 Shared Codex plan execution: `POST /api/sessions/:id/codex/plan/implement`
 with `{planId}` returns `{ok: true}` after native queue acceptance. Use the

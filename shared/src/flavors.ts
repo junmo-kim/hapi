@@ -374,7 +374,7 @@ const codex = defineFlavor({
     machineScopedNativeId: true,
     nativeIdRecoveryFromMessages: NativeIdRecovery.Codex,
     rewindProtocol: 'native-rpc',
-    rewindHistoryRestore: null,
+    rewindHistoryRestore: 'pending-intent',
     rewindStopPreparation: null,
     archivedFork: 'codex-runner',
     forkWhileRunning: 'codex-shared-turns',

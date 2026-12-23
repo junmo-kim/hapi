@@ -3473,7 +3473,7 @@ export class SyncEngine {
         // would copy rows the native side already dropped (the #1673 class of
         // drift), so history actions wait for the next prompt to settle it.
         if (session.metadata?.claudeRewind) {
-            throw new Error('A Claude rewind is pending; send a message to settle it first')
+            throw new Error('A rewind is pending; send a message to settle it first')
         }
     }
 
@@ -4619,6 +4619,10 @@ export class SyncEngine {
         if (session.metadata?.conversationHistoryDiverged === true || rawMetadata?.conversationHistoryDiverged === true) {
             return
         }
+        // The agent may still refuse. The CLI finishes or removes this intent.
+        if (intent?.nativePending === true) {
+            return
+        }
 
         const truncateFromLocalId = typeof intent?.truncateFromLocalId === 'string' && intent.truncateFromLocalId.length > 0
             ? intent.truncateFromLocalId
@@ -4754,6 +4758,7 @@ export class SyncEngine {
      */
     private committedClaudeRewindLocalId(sessionId: string, messageLocalId: string): string | null {
         const intent = asRecord(asRecord(this.sessionCache.refreshSession(sessionId)?.metadata)?.claudeRewind)
+        if (intent?.nativePending === true) return null
         const truncateFromLocalId = typeof intent?.truncateFromLocalId === 'string' && intent.truncateFromLocalId.length > 0
             ? intent.truncateFromLocalId
             : null
@@ -4773,7 +4778,8 @@ export class SyncEngine {
             const session = this.sessionCache.getSessionByNamespace(sessionId, namespace)
                 ?? this.sessionCache.refreshSession(sessionId)
             if (!session?.metadata) return
-            if (asRecord(session.metadata.claudeRewind) === null) return
+            const intent = asRecord(session.metadata.claudeRewind)
+            if (intent === null || intent.nativePending === true) return
 
             const { claudeRewind: _cleared, ...nextMetadata } = session.metadata
             const result = this.store.sessions.updateSessionMetadata(
@@ -4841,7 +4847,15 @@ export class SyncEngine {
             // side that will inevitably cut the same turns.
             try {
                 this.sessionCache.refreshSession(sessionId)
-                const intent = this.getSession(sessionId)?.metadata?.claudeRewind as { truncateFromLocalId?: string } | undefined
+                const intent = this.getSession(sessionId)?.metadata?.claudeRewind as { truncateFromLocalId?: string; nativePending?: boolean } | undefined
+                if (intent?.truncateFromLocalId === messageLocalId && intent.nativePending === true) {
+                    // The agent may have refused. The CLI finishes or removes
+                    // the intent on reconnect or before the next prompt.
+                    return {
+                        type: 'error',
+                        message: 'Rewind was interrupted; it will settle when the session reconnects'
+                    }
+                }
                 if (intent?.truncateFromLocalId === messageLocalId) {
                     try {
                         this.truncateHubTranscriptFrom(sessionId, namespace, messageLocalId, discardedThroughSeq)

@@ -401,6 +401,10 @@ export const MetadataSchema = z.object({
         truncateFromLocalId: z.string().min(1),
         keepBoundary: z.string().min(1),
         droppedPrompts: z.array(z.string().min(1)),
+        // Set by agents that can refuse the native cut (Codex) until they have
+        // confirmed it. The hub leaves such an intent alone; the CLI rewrites
+        // it without this flag or removes it.
+        nativePending: z.boolean().optional(),
         // Hub-owned confirmation that the transcript cut for this intent was
         // applied. The CLI's native proof (the re-parented post-rewind input)
         // only clears the intent once this marker is visible, so a lost RPC

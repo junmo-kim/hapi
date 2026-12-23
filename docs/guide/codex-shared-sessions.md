@@ -278,10 +278,12 @@ endpoints/tokens never go into HAPI session metadata or SSE.
 - `--profile` / `-p`: rejected. Standalone app-server 0.154 cannot select the
   native profile-v2 loader; flattening it into `-c` changes configuration
   precedence. Use a dedicated `CODEX_HOME` or explicit `-c` overrides.
-- Native in-place rewind/rollback and Web Rewind are unavailable for concurrent
-  sessions: a native mutation plus hub transcript truncation needs a commit
-  barrier across every sender. Use **Fork at message** instead. Cuts inside a
-  steered turn are rejected; select its first user message.
+- **Rewind** in HAPI removes the selected message's native turn and every later
+  one, then cuts the HAPI transcript. It needs an idle session and a thread with
+  paginated history. Cuts inside a steered turn are rejected; select its first
+  user message. A rewind or rollback started in a connected Codex terminal is
+  still refused, because it would leave the HAPI transcript unchanged.
+  A connected terminal keeps showing the removed turns until you reopen it.
 - **Fork at message** can branch from a finished historical turn while a later
   turn is still running. It excludes the selected user message's native turn
   and all later turns; the source keeps running. The selected turn and retained

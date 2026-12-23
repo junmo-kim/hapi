@@ -260,11 +260,11 @@ describe('Claude rewind hub integration', () => {
 
             await expect(engine.rewindConversation(session.id, 'default', 'local-t1')).resolves.toMatchObject({
                 type: 'error',
-                message: 'A Claude rewind is pending; send a message to settle it first',
+                message: 'A rewind is pending; send a message to settle it first',
             })
             await expect(engine.forkConversation(session.id, 'default')).resolves.toMatchObject({
                 type: 'error',
-                message: 'A Claude rewind is pending; send a message to settle it first',
+                message: 'A rewind is pending; send a message to settle it first',
             })
         } finally {
             engine.stop()
@@ -315,7 +315,7 @@ describe('Claude rewind hub integration', () => {
 
             await expect(engine.forkConversation(session.id, 'default')).resolves.toMatchObject({
                 type: 'error',
-                message: 'A Claude rewind is pending; send a message to settle it first',
+                message: 'A rewind is pending; send a message to settle it first',
             })
 
             // Two runner paths clear the intent, and the guard is metadata
@@ -375,6 +375,141 @@ describe('Claude rewind hub integration', () => {
             expect(kept).toContain('local-t1')
             expect(kept).not.toContain('local-t2')
             expect(((engine.getSession(session.id)?.metadata ?? {}) as Record<string, unknown>).conversationHistoryDiverged).not.toBe(true)
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it('keeps a pending intent and the transcript when the RPC is lost before the native cut is confirmed', async () => {
+        const { store, engine } = createEngine()
+        try {
+            const session = engine.getOrCreateSession('codex-rewind-pending-lost', {
+                path: '/tmp/project', host: 'localhost', flavor: 'codex',
+                capabilities: { conversationHistory: { rewindToMessage: true } },
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), mode: 'remote' })
+            seedTwoTurns(store, session)
+
+            ;(engine as any).rpcGateway.rewindConversation = async () => {
+                // The Codex CLI persists the intent with nativePending BEFORE
+                // thread/revert; a lost RPC reply in that window must leave
+                // the hub transcript and the intent alone.
+                const stored = store.sessions.getSession(session.id) as { metadataVersion?: number; metadata?: Record<string, unknown> }
+                store.sessions.updateSessionMetadata(session.id, {
+                    ...(stored?.metadata ?? {}),
+                    claudeRewind: {
+                        targetLocalId: 'local-t2',
+                        truncateFromLocalId: 'local-t2',
+                        keepBoundary: 'native-boundary-uuid',
+                        droppedPrompts: ['native-prompt-uuid'],
+                        nativePending: true,
+                    },
+                }, (stored?.metadataVersion ?? 1) as number, 'default')
+                ;(engine as any).sessionCache.refreshSession(session.id)
+                throw new Error('rpc gateway timeout')
+            }
+
+            await expect(engine.rewindConversation(session.id, 'default', 'local-t2')).resolves.toMatchObject({
+                type: 'error',
+                message: 'Rewind was interrupted; it will settle when the session reconnects',
+            })
+
+            const metadata = ((engine.getSession(session.id)?.metadata ?? {}) as Record<string, unknown>)
+            expect((metadata.claudeRewind as Record<string, unknown>).nativePending).toBe(true)
+            expect((metadata.claudeRewind as Record<string, unknown>).hubCutApplied).toBeUndefined()
+            expect(metadata.conversationHistoryDiverged).not.toBe(true)
+            expect(store.messages.getAllMessages(session.id).map((m) => m.localId).filter((id) => id !== null)).toEqual(["local-t1", "local-t2"])
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it('cuts once from a later committed intent write and preserves rows newer than the rewind bound', async () => {
+        const { store, engine } = createEngine()
+        let restart: SyncEngine | undefined
+        try {
+            const session = engine.getOrCreateSession('codex-rewind-pending-commit', {
+                path: '/tmp/project', host: 'localhost', flavor: 'codex',
+                capabilities: { conversationHistory: { rewindToMessage: true } },
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), mode: 'remote' })
+            seedTwoTurns(store, session)
+
+            ;(engine as any).rpcGateway.rewindConversation = async () => { throw new Error('rpc gateway timeout') }
+            // Model the CLI's pending intent write reaching the hub before the
+            // RPC reply is lost.
+            const dispatchSeq = store.messages.getMaxSeq(session.id)
+            const stored = store.sessions.getSession(session.id) as { metadataVersion?: number; metadata?: Record<string, unknown> }
+            store.sessions.updateSessionMetadata(session.id, {
+                ...(stored?.metadata ?? {}),
+                claudeRewind: {
+                    targetLocalId: 'local-t2', truncateFromLocalId: 'local-t2',
+                    keepBoundary: 'native-boundary-uuid', droppedPrompts: ['native-prompt-uuid'], nativePending: true,
+                },
+            }, (stored?.metadataVersion ?? 1) as number, 'default')
+            await expect(engine.rewindConversation(session.id, 'default', 'local-t2')).resolves.toMatchObject({ type: 'error' })
+
+            // A prompt lands after the rewind dispatch, then the CLI commits
+            // the intent (drops nativePending, echoes the dispatch bound).
+            store.messages.addMessage(session.id, { role: 'user', content: 'sent after the rewind' }, 'local-new')
+            const committed = store.sessions.getSession(session.id) as { metadataVersion?: number; metadata?: { claudeRewind?: Record<string, unknown> } }
+            const { nativePending: _dropped, ...intent } = committed.metadata?.claudeRewind ?? {}
+            store.sessions.updateSessionMetadata(session.id, {
+                ...(committed.metadata ?? {}),
+                claudeRewind: { ...intent, discardedThroughSeq: dispatchSeq },
+            }, (committed.metadataVersion ?? 1) as number, 'default')
+            engine.stop()
+
+            restart = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+            const kept = store.messages.getAllMessages(session.id).map((m) => m.localId)
+            expect(kept).toContain('local-t1')
+            expect(kept).not.toContain('local-t2')
+            expect(kept).toContain('local-new')
+            const metadata = restart.getSession(session.id)?.metadata
+            expect(metadata?.claudeRewind).toMatchObject({ truncateFromLocalId: 'local-t2', hubCutApplied: true })
+            expect(metadata?.claudeRewind?.nativePending).toBeUndefined()
+            expect(metadata?.conversationHistoryDiverged).toBeUndefined()
+        } finally {
+            engine.stop()
+            restart?.stop()
+        }
+    })
+
+    it('keeps a pending intent when the rewind RPC rejects', async () => {
+        const { store, engine } = createEngine()
+        try {
+            const session = engine.getOrCreateSession('codex-rewind-pending-reject', {
+                path: '/tmp/project', host: 'localhost', flavor: 'codex',
+                capabilities: { conversationHistory: { rewindToMessage: true } },
+            }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), mode: 'remote' })
+            seedTwoTurns(store, session)
+
+            ;(engine as any).rpcGateway.rewindConversation = async () => {
+                // A pending intent can outlive a rejection: the CLI could not
+                // read the native outcome (unreadable turns) and keeps the
+                // intent for its next start to settle.
+                const stored = store.sessions.getSession(session.id) as { metadataVersion?: number; metadata?: Record<string, unknown> }
+                store.sessions.updateSessionMetadata(session.id, {
+                    ...(stored?.metadata ?? {}),
+                    claudeRewind: {
+                        targetLocalId: 'local-t2', truncateFromLocalId: 'local-t2',
+                        keepBoundary: 'native-boundary-uuid', droppedPrompts: ['native-prompt-uuid'], nativePending: true,
+                    },
+                }, (stored?.metadataVersion ?? 1) as number, 'default')
+                ;(engine as any).sessionCache.refreshSession(session.id)
+                return { success: false, error: 'Codex refused the revert' }
+            }
+
+            await expect(engine.rewindConversation(session.id, 'default', 'local-t2')).resolves.toMatchObject({
+                type: 'error',
+                message: 'Codex refused the revert',
+            })
+
+            const metadata = ((engine.getSession(session.id)?.metadata ?? {}) as Record<string, unknown>)
+            expect((metadata.claudeRewind as Record<string, unknown>).nativePending).toBe(true)
+            expect(metadata.conversationHistoryDiverged).not.toBe(true)
+            expect(store.messages.getAllMessages(session.id).map((m) => m.localId).filter((id) => id !== null)).toEqual(["local-t1", "local-t2"])
         } finally {
             engine.stop()
         }

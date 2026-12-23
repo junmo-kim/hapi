@@ -38,6 +38,7 @@ vi.mock('../codexAppServerClient', () => ({
         async disconnect() { this.initialized = false; }
         async request(method: string, params: Record<string, unknown> = {}) {
             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
+            if (method === 'thread/turns/list') return { data: structuredClone(this.thread.turns) };
             if (method === 'thread/list') return { data: [] };
             if (method === 'thread/queue/list') return { data: this.queue };
             if (method === 'thread/settings/update') {
@@ -79,12 +80,14 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
     let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex', ...opts?.metadata };
     if (opts?.attached) metadata.codexRuntime = { kind: 'attached', bindingId: '11111111-1111-4111-8111-111111111111', state: 'attached' };
     let reconnect: (() => void) | null = null;
+    let metadataApplied: (() => void) | null = null;
     let userMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
     let retryMessage: Parameters<ApiSessionClient['onRetryQueuedMessage']>[0] | undefined;
     const updateState = vi.fn((fn: (value: AgentState) => AgentState) => { state = fn(state); });
     const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
     const send = vi.fn();
     const events = vi.fn();
+    const sentUser = vi.fn();
     const consumed = vi.fn();
     const uncertain = vi.fn();
     const sessionReady = vi.fn();
@@ -103,8 +106,9 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         },
         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
         sendSessionEvent: events, sendAgentMessage: send, emitSessionReady: sessionReady,
-        sendUserMessage() {}, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
-        sendSessionDeath() {}, async flush() {}, async flushMetadata() { return opts?.metadataFlushed ?? true; }, close() {}
+        sendUserMessage: sentUser, emitMessagesConsumed: consumed, emitSteerIndeterminate: uncertain, syncNativeQueuedMessage() {},
+        sendSessionDeath() {}, async flush() {}, async flushMetadata() { return opts?.metadataFlushed ?? true; }, close() {},
+        onMetadataApplied: (fn: (() => void) | null) => { metadataApplied = fn; }
     } as unknown as ApiSessionClient;
     registerSkillsHandlers(session.rpcHandlerManager, directory);
     const end = opts?.end ?? (async () => { throw new Error('Unexpected root archive'); });
@@ -128,12 +132,21 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
         responses: Array<{ id: string | number; result: unknown }>;
     };
     return {
-session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
+session, root, native, rpc, send, sentUser, events, consumed, uncertain, sessionReady,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
         submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
         reconnect: () => reconnect?.(),
+        // The hub drops the history locators of the rows it deletes, then marks the cut.
+        hubCut: () => {
+            const { droppedPrompts } = metadata.claudeRewind!;
+            const kept = Object.entries(metadata.conversationHistoryTurns ?? {}).filter(([, turn]) => !droppedPrompts.includes(turn));
+            metadata = { ...metadata, claudeRewind: { ...metadata.claudeRewind!, hubCutApplied: true },
+                conversationHistoryTurns: Object.fromEntries(kept),
+                conversationHistoryPoints: Object.fromEntries(kept.map(([id]) => [id, true as const])) };
+            metadataApplied?.();
+        },
         emitHubArchived: () => { for (const listener of hubArchivedListeners) listener(); },
         hubArchivedListenerCount: () => hubArchivedListeners.length,
         end,
@@ -1670,4 +1683,239 @@ describe('prompt hook block', () => {
             await blockedTurn(f, hook);
             expect(f.events.mock.calls.map(([event]) => event).filter(event => String(event.message ?? '').includes('prompt hook'))).toEqual([]);
         });
+});
+
+describe('rewind', () => {
+    const turn = (id: string, status = 'completed') => ({ id, status, items: [{ id: `user-${id}`, type: 'userMessage',
+        clientId: `message-${id}`, content: [{ type: 'text', text: id }] }] });
+    const intent = { targetLocalId: 'message-two', truncateFromLocalId: 'message-two', keepBoundary: 'one',
+        droppedPrompts: ['two', 'three'] };
+    const paginated = { thread: { historyMode: 'paginated', turns: [] } };
+
+    async function rewindable(opts: Parameters<typeof fixture>[0] = {}) {
+        const f = await fixture({ resumeSettings: paginated, turns: [turn('one'), turn('two'), turn('three')], ...opts });
+        const native = f.root.client.request.bind(f.root.client);
+        const calls: string[] = [];
+        const failing = new Set<string>();
+        const revert = vi.fn(async (params: Record<string, unknown>) => {
+            f.native.thread.turns = f.native.thread.turns.slice(0, f.native.thread.turns.findIndex(item => item.id === params.beforeTurnId));
+        });
+        vi.spyOn(f.root.client, 'request').mockImplementation(async (method, raw) => {
+            calls.push(method);
+            if (failing.delete(method)) throw new Error(`${method} failed`);
+            if (method === 'thread/revert') { await revert(raw as Record<string, unknown>); return {} as never; }
+            return await native(method, raw) as never;
+        });
+        await f.root.activate();
+        return { ...f, calls, revert, failOnce: (method: string) => { failing.add(method); }, rewind: (id: string) => f.rpc.get(RPC_METHODS.RewindConversation)!({ messageLocalId: id, discardedThroughSeq: 9 }) };
+    }
+
+    it.each([['paginated', true], ['legacy', false]])('offers rewind for %s threads: %s', async (historyMode, offered) => {
+        const f = await fixture({ resumeSettings: { thread: { historyMode, turns: [] } } });
+        expect(f.metadata().capabilities?.conversationHistory?.rewindToMessage).toBe(offered);
+    });
+
+    it('persists the intent before the native revert and keeps it until the hub has cut its transcript', async () => {
+        const f = await rewindable();
+        f.revert.mockImplementationOnce(async () => {
+            expect(f.metadata().claudeRewind).toEqual({ ...intent, nativePending: true, discardedThroughSeq: 9 });
+            f.native.thread.turns = f.native.thread.turns.slice(0, 1);
+        });
+
+        await expect(f.rewind('message-two')).resolves.toEqual({ success: true, truncateFromLocalId: 'message-two' });
+
+        expect(f.revert).toHaveBeenCalledExactlyOnceWith({ threadId: 'thread', beforeTurnId: 'two' });
+        expect(f.metadata().claudeRewind).toBeDefined();
+        f.hubCut();
+        expect(f.metadata().claudeRewind).toBeUndefined();
+    });
+
+    it('does not bring the dropped turns back into the recorded history points', async () => {
+        const f = await rewindable();
+        await f.rewind('message-two');
+        f.hubCut();
+        f.native.thread.turns.push(turn('four'));
+        await f.root.refresh();
+
+        expect(Object.keys(f.metadata().conversationHistoryTurns ?? {})).toEqual(['message-one', 'message-four']);
+        expect(Object.keys(f.metadata().conversationHistoryPoints ?? {})).toEqual(['message-one', 'message-four']);
+        await expect(f.rewind('message-three')).resolves.toMatchObject({ success: false, error: 'No native history point for this message' });
+    });
+
+    it('leaves the conversation as it was when Codex refuses the revert', async () => {
+        const f = await rewindable();
+        f.revert.mockRejectedValueOnce(new Error('revert refused'));
+
+        await expect(f.rewind('message-two')).resolves.toEqual({ success: false, outcome: 'rejected', error: 'revert refused' });
+
+        expect(f.metadata().claudeRewind).toBeUndefined();
+        expect(f.native.thread.turns.map(turn => turn.id)).toEqual(['one', 'two', 'three']);
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: true });
+    });
+
+    it('succeeds when only the reply of the revert was lost', async () => {
+        const f = await rewindable();
+        f.revert.mockImplementationOnce(async () => {
+            f.native.thread.turns = f.native.thread.turns.slice(0, 1);
+            throw new Error('reply lost');
+        });
+
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: true });
+
+        f.hubCut();
+        expect(f.metadata().claudeRewind).toBeUndefined();
+    });
+
+    it('refuses while a turn runs', async () => {
+        const f = await rewindable({ turns: [turn('one'), turn('two'), turn('three', 'inProgress')] });
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: false, error: 'Session is busy' });
+        expect(f.revert).not.toHaveBeenCalled();
+    });
+
+    it('refuses when a turn starts while the intent is saved', async () => {
+        const f = await rewindable();
+        vi.spyOn(f.session, 'flushMetadata').mockImplementationOnce(async () => {
+            f.native.notify('turn/started', { threadId: 'thread', turn: turn('four', 'inProgress') });
+            return true;
+        });
+
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: false, outcome: 'rejected', error: 'Session is busy' });
+
+        expect(f.revert).not.toHaveBeenCalled();
+        expect(f.metadata().claudeRewind).toBeUndefined();
+    });
+
+    it('accepts the next prompt without a revert when a committed rewind intent is already settled natively', async () => {
+        const f = await rewindable();
+        f.session.updateMetadata(metadata => ({ ...metadata, claudeRewind: intent }));
+
+        f.submit('next', 'message-next');
+
+        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
+        expect(f.calls.filter(method => ['thread/revert', 'thread/queue/add'].includes(method))).toEqual(['thread/queue/add']);
+    });
+
+    it('drops a pending rewind intent at start when the boundary turn is still native', async () => {
+        const f = await rewindable({ metadata: { claudeRewind: { ...intent, nativePending: true } } });
+
+        expect(f.metadata().claudeRewind).toBeUndefined();
+        expect(f.native.thread.turns.map(turn => turn.id)).toEqual(['one', 'two', 'three']);
+        expect(f.calls).not.toContain('thread/revert');
+    });
+
+    it('commits a pending rewind intent at start when the boundary turn is already gone', async () => {
+        const f = await rewindable({ metadata: { claudeRewind: { ...intent, nativePending: true } },
+            turns: [turn('one')], resumeSettings: { thread: { historyMode: 'paginated', turns: [turn('one')] } } });
+
+        expect(f.metadata().claudeRewind).toEqual(intent);
+        expect(f.calls).not.toContain('thread/revert');
+    });
+
+    it('does not touch native history when the hub does not confirm the rewind intent', async () => {
+        const f = await rewindable({ metadataFlushed: false });
+
+        await expect(f.rewind('message-two')).resolves.toMatchObject({
+            success: false, outcome: 'rejected', error: 'Rewind intent could not be persisted'
+        });
+
+        expect(f.calls).not.toContain('thread/revert');
+        expect(f.metadata().claudeRewind).toBeUndefined();
+        expect(f.native.thread.turns.map(turn => turn.id)).toEqual(['one', 'two', 'three']);
+    });
+
+    it('keeps the pending intent when the native outcome is unreadable and settles it on the next prompt', async () => {
+        const f = await rewindable();
+        f.revert.mockImplementationOnce(async () => {
+            f.failOnce('thread/turns/list');
+            throw new Error('outcome lost');
+        });
+
+        await expect(f.rewind('message-two')).rejects.toThrow('outcome lost');
+        expect(f.metadata().claudeRewind).toMatchObject({ truncateFromLocalId: 'message-two', nativePending: true });
+        const reverts = f.calls.filter(method => method === 'thread/revert').length;
+
+        f.submit('next', 'message-next');
+        await vi.waitFor(() => expect(f.native.queue).toHaveLength(1));
+        expect(f.metadata().claudeRewind).toBeUndefined();
+        expect(f.calls.filter(method => method === 'thread/revert')).toHaveLength(reverts);
+    });
+
+    it('does not touch native history when the hub already gave up on the request', async () => {
+        const f = await rewindable();
+        vi.spyOn(f.session, 'flushMetadata').mockImplementationOnce(async () => {
+            f.session.updateMetadata(metadata => ({ ...metadata, conversationHistoryDiverged: true }));
+            return true;
+        });
+
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: false, outcome: 'rejected' });
+
+        expect(f.calls).not.toContain('thread/revert');
+        expect(f.metadata().claudeRewind).toBeUndefined();
+    });
+
+    it('refuses to rewind when it cannot read the native queue', async () => {
+        const f = await rewindable();
+        f.failOnce('thread/queue/list');
+
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: false, outcome: 'rejected', error: 'thread/queue/list failed' });
+
+        expect(f.calls).not.toContain('thread/revert');
+    });
+
+    it('does not replay the child agent turns of a reverted root turn after a restart', async () => {
+        const agentTurn = (id: string, rootTurnId: string | null) => ({ id, rootTurnId, status: 'completed',
+            items: [{ id: `reply-${id}`, type: 'agentMessage', text: id }] });
+        const request = vi.spyOn(CodexAppServerClient.prototype, 'request').mockImplementation(async (method, params) => {
+            if (method === 'thread/list') return { data: [{ id: 'child', parentThreadId: 'thread' }] };
+            if (method === 'thread/loaded/list') return { data: [] };
+            if (method === 'thread/turns/list') return { data: [{ ...turn('one'), rootTurnId: 'started-elsewhere' }] };
+            if (method === 'thread/read' && (params as Record<string, unknown>).threadId === 'child') {
+                return { thread: { id: 'child', parentThreadId: 'thread', turns: [agentTurn('kept', 'one'), agentTurn('delegated', 'started-elsewhere'),
+                    agentTurn('unlinked', null), agentTurn('reverted', 'two')] } };
+            }
+            return { model: 'mock', thread: { id: 'thread', historyMode: 'paginated', turns: [turn('one')] }, data: [] };
+        });
+        try {
+            const f = await fixture({ resumeSettings: paginated });
+            const replayed = JSON.stringify(f.send.mock.calls);
+            for (const id of ['kept', 'delegated', 'unlinked']) expect(replayed).toContain(`reply-${id}`);
+            expect(replayed).not.toContain('reply-reverted');
+        } finally { request.mockRestore(); }
+    });
+
+    it('refuses to rewind while the native queue holds submissions', async () => {
+        const f = await rewindable();
+        f.native.queue.push({ id: 'queued-1', clientUserMessageId: 'm9', input: [{ type: 'text', text: 'queued' }] });
+
+        await expect(f.rewind('message-two')).resolves.toMatchObject({ success: false, outcome: 'rejected', error: 'Session has queued messages' });
+
+        expect(f.calls).not.toContain('thread/revert');
+        expect(f.metadata().claudeRewind).toBeUndefined();
+    });
+
+    it('holds a gate across the rewind so terminal turn starts wait for it to end', async () => {
+        const f = await rewindable();
+        let release!: () => void;
+        const blocked = new Promise<void>(resolve => { release = resolve; });
+        f.revert.mockImplementationOnce(async () => { await blocked; f.native.thread.turns = f.native.thread.turns.slice(0, 1); });
+
+        const pending = f.rewind('message-two');
+        await vi.waitFor(() => expect(f.root.rewindGate).toBeDefined());
+        let gateSettled = false;
+        void f.root.rewindGate!.then(() => { gateSettled = true; });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(gateSettled).toBe(false);
+
+        release();
+        await pending;
+        expect(f.root.rewindGate).toBeUndefined();
+        expect(gateSettled).toBe(true);
+    });
+
+    it('does not replay the dropped turns when it starts with an interrupted rewind', async () => {
+        const f = await fixture({ metadata: { claudeRewind: intent }, turns: [turn('one'), turn('two'), turn('three')],
+            resumeSettings: { thread: { historyMode: 'paginated', turns: [turn('one'), turn('two'), turn('three')] } } });
+        expect(Object.keys(f.metadata().conversationHistoryTurns ?? {})).toEqual(['message-one']);
+        expect(f.sentUser.mock.calls.map(([, , id]) => id)).not.toContain('message-two');
+    });
 });

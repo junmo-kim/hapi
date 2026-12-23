@@ -60,6 +60,7 @@ export class SharedCodexProjection {
     private readonly firstUserByTurn = new Map<string, string>();
     private readonly historyPoints = new Set<string>();
     private historyUpdateQueued = false;
+    private readonly discardedTurns = new Set<string>();
     private readonly turnModels = new Map<string, string>();
     // Unlike transcript emission, title side effects survive reset/replay.
     private readonly pendingTitles = new Map<string, string>();
@@ -87,7 +88,18 @@ export class SharedCodexProjection {
         }
     }
 
-    turnFor(id: string): string | undefined { return this.turns.get(id); }
+    turnFor(id: string): string | undefined {
+        const turn = this.turns.get(id);
+        return turn && !this.discardedTurns.has(turn) ? turn : undefined;
+    }
+    /** Turns a rewind drops: the hub deletes their rows, so no replay may send them again. */
+    discardTurns(ids: string[]): void { for (const id of ids) this.discardedTurns.add(id); }
+    private recordedTurns(): [string, string][] {
+        return [...this.turns].filter(([, turn]) => !this.discardedTurns.has(turn));
+    }
+    private recordedPoints(): string[] {
+        return [...this.historyPoints].filter(id => !this.discardedTurns.has(this.turns.get(id) ?? ''));
+    }
     // Transport replay clears emission state, not child ordering: queued native
     // events can drain before the replacement snapshot arrives. Reverted native
     // history uses a new projection/view instead of this reconnect path.
@@ -103,10 +115,10 @@ export class SharedCodexProjection {
     resetAfterHubReconnect(): void { this.converter = new AppServerEventConverter(); this.emitted.clear(); }
 
     private hasUnpublishedHistory(metadata: Metadata | null): boolean {
-        for (const [id, turn] of this.turns) {
+        for (const [id, turn] of this.recordedTurns()) {
             if (metadata?.conversationHistoryTurns?.[id] !== turn) return true;
         }
-        for (const id of this.historyPoints) {
+        for (const id of this.recordedPoints()) {
             if (metadata?.conversationHistoryPoints?.[id] !== true) return true;
         }
         return false;
@@ -126,10 +138,10 @@ export class SharedCodexProjection {
             if (!this.hasUnpublishedHistory(current)) return current;
             return {
                 ...current,
-                conversationHistoryTurns: { ...current.conversationHistoryTurns, ...Object.fromEntries(this.turns) },
+                conversationHistoryTurns: { ...current.conversationHistoryTurns, ...Object.fromEntries(this.recordedTurns()) },
                 conversationHistoryPoints: {
                     ...current.conversationHistoryPoints,
-                    ...Object.fromEntries([...this.historyPoints].map(id => [id, true as const]))
+                    ...Object.fromEntries(this.recordedPoints().map(id => [id, true as const]))
                 }
             };
         }, { skipUnchanged: true });
@@ -449,7 +461,7 @@ export class SharedCodexProjection {
         let latestTitle: string | undefined;
         for (const value of turns) {
             const turn = record(value);
-            if (!Array.isArray(turn.items)) continue;
+            if (!Array.isArray(turn.items) || this.discardedTurns.has(string(turn.id) ?? '')) continue;
             // The legacy launcher already stored this turn without stable ids (#2086).
             if (stored?.includes(string(turn.id) ?? '')) continue;
             for (const item of turn.items) {
