@@ -270,7 +270,6 @@ function FixtureThread() {
                     historyVersion={historyVersion}
                     forceScrollToken={0}
                     outlineOpen={false}
-                    outlineItems={[]}
                     onOutlineOpenChange={noop}
                 />
             </div>

@@ -2,9 +2,14 @@ import { useMemo, useRef, useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import { AssistantRuntimeProvider } from '@assistant-ui/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+    conversationOutlineLabel,
+    getConversationOutlineText,
+    matchesOutlineQuery
+} from '@hapi/protocol/conversationOutline'
 import '../src/index.css'
 import type { ApiClient } from '../src/api/client'
-import type { DecryptedMessage, MessagesResponse, Session } from '../src/types/api'
+import type { ConversationOutlineResponse, DecryptedMessage, MessagesResponse, Session } from '../src/types/api'
 import { I18nProvider } from '../src/lib/i18n-context'
 import { useMessages } from '../src/hooks/queries/useMessages'
 import { normalizeDecryptedMessage } from '../src/chat/normalize'
@@ -16,7 +21,6 @@ import { useHappyRuntime } from '../src/lib/assistant-runtime'
 import { HappyThread } from '../src/components/AssistantChat/HappyThread'
 import type { ChatBlock } from '../src/chat/types'
 import { getMessageWindowState, ingestIncomingMessages } from '../src/lib/message-window-store'
-import { buildConversationOutline } from '../src/chat/outline'
 
 // Drives the real message-window store + chat pipeline + HappyThread against a
 // fake paginated message API, so e2e tests can exercise older-history loading
@@ -27,6 +31,7 @@ const SESSION_ID = 'history-load-fixture'
 const SWITCH_OVERFLOW_SESSION_ID = 'session-overflow-margin'
 const SWITCH_SHORT_TAIL_SESSION_ID = 'session-short-tail'
 const TOTAL_MESSAGES = 1200
+const OUTLINE_PAGE_SIZE = 20
 const SWITCH_TOTAL_MESSAGES = 220
 const BASE_AT = 1_700_000_000_000
 
@@ -395,6 +400,25 @@ const fakeApi = {
     getHubSettings: async () => ({ sessionSummaryInChat: false }),
     getMachines: async () => ({ machines: [] }),
     getGeneratedImageBlob: async () => new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160"><rect width="240" height="160" fill="lightblue"/></svg>'], { type: 'image/svg+xml' }),
+    getConversationOutline: async (
+        _sessionId: string,
+        options: { before?: string; q?: string }
+    ): Promise<ConversationOutlineResponse> => {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        const [beforeAt, beforeSeq] = options.before?.split(':').map(Number) ?? [Infinity, Infinity]
+        const items = allMessages.flatMap((message) => {
+            const position = positionOf(message)
+            const isOlder = position.at < beforeAt || (position.at === beforeAt && position.seq < beforeSeq)
+            const text = isOlder
+                ? getConversationOutlineText({ content: message.content, invokedAt: message.invokedAt ?? null })
+                : null
+            if (text === null || !matchesOutlineQuery(text, options.q ?? '')) return []
+            return [{ messageId: message.id, label: conversationOutlineLabel(text), createdAt: message.createdAt, position }]
+        }).reverse()
+        const page = items.slice(0, OUTLINE_PAGE_SIZE)
+        const last = page.at(-1)?.position
+        return { items: page, nextBefore: last && items.length > page.length ? `${last.at}:${last.seq}` : null }
+    },
     getMessages: async (requestedSessionId: string, query: {
         limit?: number
         beforeAt?: number | null
@@ -586,7 +610,6 @@ function FixtureThreadSession(props: { activeSessionId: string }) {
                 historyVersion={historyVersion}
                 forceScrollToken={forceScrollToken}
                 outlineOpen={navigationShell && outlineOpen}
-                outlineItems={navigationShell ? buildConversationOutline(reconciled.blocks) : []}
                 onOutlineOpenChange={setOutlineOpen}
                 initialTargetMessageId={wrapSearchWindow ? 'm-1200' : undefined}
                 hasMoreNewerMessages={wrapSearchWindow}
