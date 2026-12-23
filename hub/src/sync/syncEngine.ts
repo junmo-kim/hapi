@@ -3473,7 +3473,7 @@ export class SyncEngine {
         // would copy rows the native side already dropped (the #1673 class of
         // drift), so history actions wait for the next prompt to settle it.
         if (session.metadata?.claudeRewind) {
-            throw new Error('A Claude rewind is pending; send a message to settle it first')
+            throw new Error('A rewind is pending; send a message to settle it first')
         }
     }
 

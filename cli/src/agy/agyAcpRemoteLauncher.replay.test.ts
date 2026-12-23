@@ -134,7 +134,9 @@ function makeClient() {
         setSteerDeliveryState: vi.fn(async () => true),
         getMetadata: vi.fn(() => null),
         keepAlive: vi.fn(),
-        emitSessionReady: vi.fn()
+        emitSessionReady: vi.fn(),
+        onMetadataApplied: vi.fn(),
+        flushMetadata: vi.fn(async () => true)
     };
 }
 

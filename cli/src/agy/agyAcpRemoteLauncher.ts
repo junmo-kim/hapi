@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { RawJSONLines } from '@/claude/types';
 import { statSync, watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { RPC_METHODS, splitAgyModelSelection } from '@hapi/protocol';
-import type { ForkConversationRpcResult } from '@hapi/protocol/apiTypes';
+import type { ForkConversationRpcResult, RewindConversationRpcResult } from '@hapi/protocol/apiTypes';
 import type { PermissionMode as ProtocolPermissionMode } from '@hapi/protocol/types';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import { logger } from '@/ui/logger';
@@ -92,6 +92,7 @@ const CANCEL_HARD_STOP_MS = 10_000;
 const PROMPT_SEND_POLL_MS = 50;
 const ECHO_BUFFER_LIMIT = 64 * 1024;
 const REACTIVE_POLL_MS = 350;
+const REWIND_PERSIST_TIMEOUT_MS = 15_000;
 // Cold web opens load only the latest 20 messages; re-emit an unchanged
 // context snapshot once enough persisted messages have followed it so the
 // composer meter stays inside the latest page on reopen.
@@ -471,6 +472,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly settledFromTranscript: string[] = [];
     private backendLost = false;
     private readonly backendDisconnects = new WeakMap<AcpSdkBackend, Promise<void>>();
+    /** Set while a rewind moves the session to another conversation; the main loop waits for it. */
+    private rewinding: Promise<void> | null = null;
     private startBackendAbort: AbortController | null = null;
     private startBackendPromise: Promise<void> | null = null;
     private hasReceivedAvailableCommands = false;
@@ -542,6 +545,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             RPC_METHODS.ForkConversation,
             async (payload: unknown) => await this.handleFork(payload)
         );
+        session.client.rpcHandlerManager.registerHandler(
+            RPC_METHODS.RewindConversation,
+            async (payload: unknown) => await this.handleRewind(payload)
+        );
+        session.client.onMetadataApplied(() => this.clearCommittedRewind());
+        this.clearCommittedRewind();
         this.titleSync = createAcpSessionTitleSync(session.client);
         // Registered before the start: a session that waits for the agy sign-in
         // must still answer Stop.
@@ -556,6 +565,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             // Stop replaces the controller, so check the signal this wait used.
             const signal = this.abortController.signal;
             const nextWork = await this.waitForNextBatchOrWakeup(signal);
+            if (this.rewinding) {
+                await this.rewinding;
+                // The wakeup belongs to the conversation the rewind left.
+                if (nextWork.kind === 'wakeup') continue;
+            }
             if (nextWork.kind === 'wakeup') {
                 const wakeupRun = this.runReactiveWakeup();
                 this.turnSettled = wakeupRun.then(() => {}, () => {});
@@ -1348,25 +1362,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 if (this.shouldExit || signal.aborted) {
                     throw new Error('ACP start aborted');
                 }
-                this.backgroundCommands.length = 0;
-                this.settledSyntheticCommands.length = 0;
-                this.settledReplayTaskIds.clear();
-                this.deferredTruncatedSystemSteps.clear();
-                this.retainedAmbiguousCompletions.length = 0;
-                this.nativeToolNames.clear();
-                this.syntheticCallAliases.clear();
-                this.clearBackgroundTasksSnapshot();
-                this.settledFromTranscript.length = 0;
-                this.stoppedWakeupCallIds.clear();
+                this.forgetConversationCommands();
             }
-            if (this.acpSessionId !== acpSessionId) {
-                this.lastTranscriptStepIndex = -1;
-                this.pausedWakeupStepIndex = null;
-                this.lastTurnTranscriptState = null;
-                this.lastContextUsage = null;
-                this.messagesSinceContextUsage = 0;
-            }
-            this.acpSessionId = acpSessionId;
+            this.enterConversation(acpSessionId);
             const reportedCommands = backend.getAvailableCommands?.(acpSessionId) ?? [];
             if (reportedCommands.length > 0) {
                 this.recordAvailableCommands(reportedCommands);
@@ -1374,9 +1372,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             this.syncTranscriptCursor();
             session.onSessionFound(acpSessionId);
             const supportsFork = backend.supportsSessionFork();
+            const supportsRewind = supportsFork && backend.supportsSessionResume();
             const newConversation = acpSessionId !== resumeSessionId;
             session.client.updateMetadata((metadata) =>
-                withAgyConversationHistory(metadata, { supportsFork, newConversation }));
+                withAgyConversationHistory(metadata, { supportsFork, supportsRewind, newConversation }));
             session.client.emitSessionReady();
             if (resumeSessionId === acpSessionId) {
                 const existingTitle = await readAgyConversationTitle(acpSessionId);
@@ -1823,10 +1822,116 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.session.client.updateMetadata((metadata) => withAgyHistoryPoint(metadata, localId, stepBeforePrompt));
     }
 
+    private forgetConversationCommands(): void {
+        this.backgroundCommands.length = 0;
+        this.settledSyntheticCommands.length = 0;
+        this.settledReplayTaskIds.clear();
+        this.deferredTruncatedSystemSteps.clear();
+        this.retainedAmbiguousCompletions.length = 0;
+        this.nativeToolNames.clear();
+        this.syntheticCallAliases.clear();
+        this.clearBackgroundTasksSnapshot();
+        this.settledFromTranscript.length = 0;
+        this.stoppedWakeupCallIds.clear();
+    }
+
+    private enterConversation(acpSessionId: string): void {
+        if (this.acpSessionId !== acpSessionId) {
+            this.lastTranscriptStepIndex = -1;
+            this.pausedWakeupStepIndex = null;
+            this.lastTurnTranscriptState = null;
+            this.lastContextUsage = null;
+            this.messagesSinceContextUsage = 0;
+        }
+        this.acpSessionId = acpSessionId;
+    }
+
+    /**
+     * agy cannot truncate a conversation over ACP, so a rewind moves this
+     * session to a copy that ends before the message.
+     */
+    private async handleRewind(payload: unknown): Promise<RewindConversationRpcResult> {
+        const rejected = (error: string) => ({ success: false as const, outcome: 'rejected' as const, error });
+        const { messageLocalId, discardedThroughSeq } = (payload ?? {}) as { messageLocalId?: unknown; discardedThroughSeq?: unknown };
+        if (typeof messageLocalId !== 'string' || !messageLocalId) return rejected('messageLocalId is required');
+        if (this.turn || this.reactiveWakeupAbort || this.rewinding) return rejected('Session is busy');
+        if (this.session.client.getMetadata()?.claudeRewind) return rejected('A rewind is already pending');
+        // Their completion would wake the conversation this session leaves.
+        if (this.activeBgTasks.size > 0) return rejected('Background commands are still running');
+        const backend = this.backend;
+        const source = this.acpSessionId;
+        if (!backend || !source || this.backendLost || !backend.isTransportAlive()) {
+            return rejected('Antigravity session is not ready');
+        }
+        // Holds the main loop: neither a queued prompt nor a wakeup may start on the conversation being left.
+        let release!: () => void;
+        this.rewinding = new Promise<void>((resolve) => { release = resolve; });
+        try {
+            let child: string | undefined;
+            try {
+                child = await this.forkConversation(backend, source, messageLocalId);
+                const meta = this.sessionMetaForBackend(backend);
+                await backend.resumeSession({
+                    sessionId: child,
+                    cwd: this.session.path,
+                    mcpServers: this.acpMcpServers,
+                    ...(meta ? { meta } : {})
+                });
+            } catch (error) {
+                // The session still runs on the untouched source conversation.
+                if (child) await this.closeConversation(backend, child);
+                return rejected(errorMessage(error));
+            }
+            this.forgetConversationCommands();
+            this.enterConversation(child);
+            this.syncTranscriptCursor();
+            this.currentModelId = backend.getSessionModelsMetadata(child)?.currentModelId ?? null;
+            // One metadata write moves the session and records the hub's cut, so
+            // a lost reply or a restart never sees one without the other.
+            this.session.onSessionFound(child, {
+                claudeRewind: {
+                    targetLocalId: messageLocalId,
+                    truncateFromLocalId: messageLocalId,
+                    keepBoundary: child,
+                    droppedPrompts: [],
+                    ...(typeof discardedThroughSeq === 'number' && Number.isSafeInteger(discardedThroughSeq) && discardedThroughSeq >= 0
+                        ? { discardedThroughSeq }
+                        : {})
+                }
+            });
+            // The session has moved, and the write keeps retrying after a timeout,
+            // so an unconfirmed write is not a failed rewind.
+            if (!await this.session.client.flushMetadata(REWIND_PERSIST_TIMEOUT_MS)) {
+                logger.debug('[agy-acp] the rewound conversation is not saved yet');
+            }
+            await this.closeConversation(backend, source);
+            return { success: true, truncateFromLocalId: messageLocalId };
+        } finally {
+            this.rewinding = null;
+            release();
+        }
+    }
+
+    private async closeConversation(backend: AcpSdkBackend, sessionId: string): Promise<void> {
+        await backend.closeSession(sessionId).catch((error: unknown) => {
+            logger.debug('[agy-acp] closing a conversation failed', error);
+        });
+    }
+
+    /** The session already runs on the rewound conversation, so the intent goes as soon as the hub has cut its transcript. */
+    private clearCommittedRewind(): void {
+        if (this.session.client.getMetadata()?.claudeRewind?.hubCutApplied !== true) return;
+        this.session.client.updateMetadata((metadata) => {
+            if (metadata.claudeRewind?.hubCutApplied !== true) return metadata;
+            const { claudeRewind: _committed, ...rest } = metadata;
+            return rest;
+        });
+    }
+
     private async handleFork(payload: unknown): Promise<ForkConversationRpcResult> {
         const requested = (payload as { messageLocalId?: unknown } | null | undefined)?.messageLocalId;
         const messageLocalId = typeof requested === 'string' ? requested : undefined;
-        if (this.turn || this.reactiveWakeupAbort) throw new Error('Session is busy');
+        if (this.turn || this.reactiveWakeupAbort || this.rewinding) throw new Error('Session is busy');
         const backend = this.backend;
         const acpSessionId = this.acpSessionId;
         if (!backend || !acpSessionId || this.backendLost || !backend.isTransportAlive()) {
@@ -1834,9 +1939,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }
         const nativeSessionId = await this.forkConversation(backend, acpSessionId, messageLocalId);
         // The hub starts the child in its own agy process.
-        await backend.closeSession(nativeSessionId).catch((error: unknown) => {
-            logger.debug('[agy-acp] closing the forked session failed', error);
-        });
+        await this.closeConversation(backend, nativeSessionId);
         return { nativeSessionId };
     }
 

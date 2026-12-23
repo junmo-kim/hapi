@@ -72,6 +72,7 @@ type PromptScript = (onUpdate: (message: AgentMessage) => void) => Promise<void>
 class FakeAgyBackend {
     readonly calls: string[] = [];
     readonly prompts: PromptContent[][] = [];
+    readonly promptSessionIds: string[] = [];
     readonly setModeCalls: string[] = [];
     readonly setModelCalls: string[] = [];
     readonly resumeCalls: string[] = [];
@@ -179,7 +180,7 @@ class FakeAgyBackend {
         return this.promptInFlight || this.draining || this.openSteers > 0;
     }
     async prompt(
-        _sessionId: string,
+        sessionId: string,
         content: PromptContent[],
         onUpdate: (message: AgentMessage) => void,
         options?: {
@@ -194,6 +195,7 @@ class FakeAgyBackend {
             Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true });
             throw error;
         }
+        this.promptSessionIds.push(sessionId);
         this.prompts.push(content);
         this.promptInFlight = true;
         timing?.onSent?.();
@@ -330,7 +332,9 @@ function makeClient() {
         setSteerDeliveryState: vi.fn(async () => true),
         getMetadata: vi.fn(() => null),
         keepAlive: vi.fn(),
-        emitSessionReady: vi.fn()
+        emitSessionReady: vi.fn(),
+        onMetadataApplied: vi.fn(),
+        flushMetadata: vi.fn(async () => true)
     };
 }
 
@@ -4083,7 +4087,7 @@ describe('agy conversation history', () => {
         await h.turn('m2', 'agy-conv-new', [PROMPT(0), REPLY(2), PROMPT(3), REPLY(4)]);
 
         expect(h.metadata()).toMatchObject({
-            capabilities: { conversationHistory: { forkCurrent: true, forkAtMessage: true } },
+            capabilities: { conversationHistory: { forkCurrent: true, forkAtMessage: true, rewindToMessage: true } },
             conversationHistoryPoints: { m2: true },
             conversationHistoryIndexes: { m2: 2 }
         });
@@ -4153,5 +4157,105 @@ describe('agy conversation history', () => {
         await pending;
         expect(h.backend.forkCalls).toEqual([]);
         await h.stop();
+    });
+
+    describe('rewind', () => {
+        async function twoTurns() {
+            const h = startHistorySession();
+            await h.turn('m1', 'agy-conv-new', [PROMPT(0), REPLY(2)]);
+            await h.turn('m2', 'agy-conv-new', [PROMPT(0), REPLY(2), PROMPT(3), REPLY(4)]);
+            return h;
+        }
+
+        it('moves the session to a copy that ends before the message', async () => {
+            const h = await twoTurns();
+
+            await expect(h.rpc(RPC_METHODS.RewindConversation, { messageLocalId: 'm2', discardedThroughSeq: 7 }))
+                .resolves.toEqual({ success: true, truncateFromLocalId: 'm2' });
+
+            expect(h.backend.forkCalls).toEqual([{ sessionId: 'agy-conv-new', messageId: 'step-2' }]);
+            expect(h.backend.resumeCalls.at(-1)).toBe('agy-conv-fork');
+            expect(h.backend.closeCalls).toEqual(['agy-conv-new']);
+            expect(h.metadata()).toMatchObject({
+                agySessionId: 'agy-conv-fork',
+                claudeRewind: { truncateFromLocalId: 'm2', discardedThroughSeq: 7 }
+            });
+
+            // The next prompt runs on the copy, and its own rewind point is recorded there.
+            await h.turn('m3', 'agy-conv-fork', [PROMPT(3), REPLY(5)]);
+            expect(h.backend.promptSessionIds).toEqual(['agy-conv-new', 'agy-conv-new', 'agy-conv-fork']);
+            expect(h.metadata().conversationHistoryIndexes).toMatchObject({ m3: 2 });
+            await h.stop();
+        });
+
+        it('saves the new conversation and the pending hub cut in one metadata write', async () => {
+            const h = await twoTurns();
+            const writes: Array<Record<string, unknown>> = [];
+            const apply = h.client.updateMetadata.getMockImplementation()!;
+            h.client.updateMetadata.mockImplementation((update: (current: object) => object) => {
+                apply(update);
+                writes.push(h.metadata());
+            });
+            await h.rpc(RPC_METHODS.RewindConversation, { messageLocalId: 'm2' });
+            const moved = writes.find((metadata) => metadata.agySessionId === 'agy-conv-fork');
+            expect(moved).toHaveProperty('claudeRewind.truncateFromLocalId', 'm2');
+            await h.stop();
+        });
+
+        it('clears the intent only after the hub confirms its cut', async () => {
+            const h = await twoTurns();
+            await h.rpc(RPC_METHODS.RewindConversation, { messageLocalId: 'm2' });
+            const applied = h.client.onMetadataApplied.mock.calls[0]![0] as () => void;
+
+            applied();
+            expect(h.metadata()).toHaveProperty('claudeRewind');
+            h.client.updateMetadata((metadata: { claudeRewind?: object }) => ({
+                ...metadata, claudeRewind: { ...metadata.claudeRewind, hubCutApplied: true }
+            }));
+            applied();
+            expect(h.metadata()).not.toHaveProperty('claudeRewind');
+            await h.stop();
+        });
+
+        it('stays on the source conversation when agy cannot open the copy', async () => {
+            const h = await twoTurns();
+            h.backend.resumeError = new Error('cannot open');
+            await expect(h.rpc(RPC_METHODS.RewindConversation, { messageLocalId: 'm2' }))
+                .resolves.toEqual({ success: false, outcome: 'rejected', error: 'cannot open' });
+            expect(h.backend.closeCalls).toEqual(['agy-conv-fork']);
+            expect(h.metadata()).toHaveProperty('agySessionId', 'agy-conv-new');
+            expect(h.metadata()).not.toHaveProperty('claudeRewind');
+            await h.turn('m3', 'agy-conv-new', [PROMPT(0), REPLY(2), PROMPT(3), REPLY(4), PROMPT(5), REPLY(6)]);
+            expect(h.backend.promptSessionIds.at(-1)).toBe('agy-conv-new');
+            await h.stop();
+        });
+
+        it('reports the move as done when the hub confirms the write late', async () => {
+            const h = await twoTurns();
+            h.client.flushMetadata.mockResolvedValueOnce(false);
+
+            await expect(h.rpc(RPC_METHODS.RewindConversation, { messageLocalId: 'm2' }))
+                .resolves.toEqual({ success: true, truncateFromLocalId: 'm2' });
+
+            await h.turn('m3', 'agy-conv-fork', [PROMPT(3), REPLY(5)]);
+            expect(h.backend.promptSessionIds.at(-1)).toBe('agy-conv-fork');
+            await h.stop();
+        });
+
+        it('holds a prompt that arrives during the rewind until the session has moved', async () => {
+            const h = await twoTurns();
+            let open!: () => void;
+            h.backend.resumeSessionGate = () => new Promise<void>((resolve) => { open = resolve; });
+            const rewind = h.rpc(RPC_METHODS.RewindConversation, { messageLocalId: 'm2' });
+            await vi.waitFor(() => expect(open).toBeTypeOf('function'));
+            const next = h.turn('m3', 'agy-conv-fork', [PROMPT(3), REPLY(5)]);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            expect(h.backend.promptSessionIds).toHaveLength(2);
+            open();
+            await rewind;
+            await next;
+            expect(h.backend.promptSessionIds.at(-1)).toBe('agy-conv-fork');
+            await h.stop();
+        });
     });
 });

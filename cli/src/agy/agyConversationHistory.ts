@@ -24,7 +24,7 @@ export function agyStepMessageId(stepIndex: number): string {
 /** Publishes what this conversation supports; a new conversation invalidates the recorded points. */
 export function withAgyConversationHistory(
     metadata: Metadata,
-    opts: { supportsFork: boolean; newConversation: boolean }
+    opts: { supportsFork: boolean; supportsRewind: boolean; newConversation: boolean }
 ): Metadata {
     const { conversationHistory: _stale, ...capabilities } = metadata.capabilities ?? {};
     const { conversationHistoryPoints, conversationHistoryIndexes, ...rest } = metadata;
@@ -32,7 +32,7 @@ export function withAgyConversationHistory(
     const conversationHistory = toConversationHistoryCapabilities({
         forkCurrent: support,
         forkAtMessage: support,
-        rewindToMessage: 'unsupported'
+        rewindToMessage: opts.supportsRewind ? 'supported' : 'unsupported'
     });
     return {
         ...rest,

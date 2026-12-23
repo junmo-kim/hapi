@@ -260,11 +260,11 @@ describe('Claude rewind hub integration', () => {
 
             await expect(engine.rewindConversation(session.id, 'default', 'local-t1')).resolves.toMatchObject({
                 type: 'error',
-                message: 'A Claude rewind is pending; send a message to settle it first',
+                message: 'A rewind is pending; send a message to settle it first',
             })
             await expect(engine.forkConversation(session.id, 'default')).resolves.toMatchObject({
                 type: 'error',
-                message: 'A Claude rewind is pending; send a message to settle it first',
+                message: 'A rewind is pending; send a message to settle it first',
             })
         } finally {
             engine.stop()
@@ -315,7 +315,7 @@ describe('Claude rewind hub integration', () => {
 
             await expect(engine.forkConversation(session.id, 'default')).resolves.toMatchObject({
                 type: 'error',
-                message: 'A Claude rewind is pending; send a message to settle it first',
+                message: 'A rewind is pending; send a message to settle it first',
             })
 
             // Two runner paths clear the intent, and the guard is metadata

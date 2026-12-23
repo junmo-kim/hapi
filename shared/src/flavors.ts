@@ -310,7 +310,7 @@ const agy = defineFlavor({
     machineScopedNativeId: true,
     nativeIdRecoveryFromMessages: null,
     rewindProtocol: 'native-rpc',
-    rewindHistoryRestore: null,
+    rewindHistoryRestore: 'pending-intent',
     rewindStopPreparation: null,
     archivedFork: null,
     forkWhileRunning: null,
